@@ -13,9 +13,3 @@ build:
 # Copies the built app to the PocketBook mounted at `drive` (for example E:)
 copy drive:
     Copy-Item target/rado-ink.app {{drive}}/applications/rado-ink.app
-
-# For a computer that can copy to the PocketBook over USB (`just serve <app> <rado.cfg>`, paths without spaces):
-# offers files (default: the built app) on the laptop's Wi-Fi address, port 8765
-[no-cd]
-serve *files:
-    node {{justfile_directory()}}/scripts/serve.mjs {{files}}

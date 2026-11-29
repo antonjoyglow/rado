@@ -18,7 +18,7 @@ The built app links Slint under GPL-3.0, so it is GPL-3.0 as a whole; the crates
    - `target/rado-ink.app` to `applications/rado-ink.app`;
    - `rado.cfg` to `system/config/rado.cfg`.
 
-   With the PocketBook mounted on this computer, `just copy E:` copies the app. When USB storage is blocked here, `just serve <full path to rado-ink.app> <full path to rado.cfg>` offers both files on the laptop's Wi-Fi address (port 8765, links printed) for another computer on the same Wi-Fi to download and copy; Windows Firewall asks the first time whether Node may accept connections. Stop it with Ctrl+C, then delete every copy of `rado.cfg` but the device's: it holds the token.
+   With the PocketBook mounted on this computer, `just copy E:` copies the app. When USB storage is blocked here, `node scripts/serve.mjs "<path to rado-ink.app>" "<path to rado.cfg>"` offers both files on the laptop's Wi-Fi address (port 8765, links printed) for another computer on the same Wi-Fi to download and copy; Windows Firewall asks the first time whether Node may accept connections. Stop it with Ctrl+C, then delete every copy of `rado.cfg` but the device's: it holds the token.
 3. **Keep the device awake:** the app doesn't turn standby or auto power-off off yet (#185), so the device's own timers close it. Set its lock and power-off timers to the longest values or Never (Settings → Saving battery on 6.x firmware; to confirm).
 4. **Start** rado-ink from the Applications list. It turns Wi-Fi on at start if it is off.
 
@@ -51,6 +51,6 @@ The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answer
 
 ## Develop
 
-- `just preview` runs the page in a desktop window (it builds with MSVC through `scripts/msvc.cmd`) against `mock-rado.mjs`, which serves `target/preview-list.json`, copied once from `fixtures/list.json`. Edit that copy while it runs to change the list; stop the mock for the offline banner.
+- `just preview` runs the page in a desktop window (it builds with MSVC through `../scripts/msvc.cmd`) against `mock-rado.mjs`, which serves `target/preview-list.json`, copied once from `fixtures/list.json`. Edit that copy while it runs to change the list; stop the mock for the offline banner.
 - `cargo test -p ink-core` runs the model's tests; CI also runs clippy for the preview and device builds.
 - The PocketBook SDK emulator setup (WSL, Docker, 8-bit grey only) is in the comments of #183.
