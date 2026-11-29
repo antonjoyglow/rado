@@ -12,7 +12,7 @@ Keep a good pace: no tests after every edit, only the check at the end (step 4).
    - the tests you'll add;
    - the behaviour that changes for existing users' data.
 2. **Grill the plan.** Give the plan and the issue to one blind reviewer subagent (model opus, effort high). Ask what is wrong or missing, what is simpler, and which existing test or doc contradicts it. Fix the plan. Ask the owner only when a decision has no sensible default.
-3. **Implement**, with regression tests in the existing suites (cargo `mod tests`, vitest). UI changes also add a case to `e2e/` and run `npm run e2e`; behaviour only the real WebView2 shows (windows, focus, theme on a live app) also runs `npm run e2e:webview2` (README, "Commands"). Code rules:
+3. **Implement**, with regression tests in the existing suites (cargo `mod tests`, vitest). UI changes also add a case to `e2e/` and run `npm run e2e`; behaviour only the real WebView2 shows (windows, focus, theme on a live app) also runs `npm run e2e:webview2` (CONTRIBUTING.md, "Commands"). Code rules:
    - comments only for constraints the code can't show;
    - no dead code;
    - English only;
@@ -37,7 +37,7 @@ Stay in your worktree and cut one branch per PR with `git switch -c <branch> ori
 
 ## Never
 
-- install Rado or run an installer (a Claude desktop session installs into the app's private AppData; see README, "Commands");
+- install Rado or run an installer (a Claude desktop session installs into the app's private AppData; see CONTRIBUTING.md, "Commands");
 - enter or read real tokens;
 - touch the real `%APPDATA%\dev.antonis.rado`;
 - change system settings;
@@ -57,5 +57,5 @@ Windows: Git Bash mangles backslashes in heredocs and inline scripts, so write s
 ## Release-level steps
 
 1. After the last issue PR merges and before QA: one blind Opus review (effort high) of `git diff main...<release branch>`, asking specifically for interactions between PRs: shared state, load paths, migrations, settings and data-file formats. Per-PR reviews don't see these.
-2. QA, then release as in README, "Releasing".
-3. At release end, archive the issue sessions and remove the worktrees as in README, "Releasing", step 8.
+2. QA, then release as in [releasing.md](releasing.md).
+3. At release end, archive the issue sessions and remove the worktrees as in [releasing.md](releasing.md), step 8.

@@ -1,6 +1,6 @@
 # rado-ink
 
-Rado's "what waits on me" on a PocketBook Era Color (firmware 6.10). The app only reads: it shows the active workspace of the Rado on your laptop and changes nothing there. Pairing on the laptop side is in the main README, "PocketBook".
+Rado's "what waits on me" on a PocketBook Era Color (firmware 6.10). The app only reads: it shows the active workspace of the Rado on your laptop and changes nothing there. Pairing on the laptop side is in [docs/pocketbook.md](../docs/pocketbook.md).
 
 - `core/`: the host-testable part (config, list parsing, the page's model, retry timing).
 - `app/`: the InkView and Slint shell; with the `preview` feature, a desktop window instead.
@@ -13,7 +13,7 @@ The built app links Slint under GPL-3.0, so it is GPL-3.0 as a whole; the crates
 
 ## Install
 
-1. **Pair** as in the main README, "PocketBook", and save the **Copy config** text as a file named `rado.cfg`.
+1. **Pair** as in [docs/pocketbook.md](../docs/pocketbook.md), and save the **Copy config** text as a file named `rado.cfg`.
 2. **Copy two files** to the PocketBook over USB:
    - `target/rado-ink.app` to `applications/rado-ink.app`;
    - `rado.cfg` to `system/config/rado.cfg`.

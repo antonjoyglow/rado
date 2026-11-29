@@ -1,0 +1,12 @@
+# PocketBook
+
+A PocketBook e-reader can show what waits on you in the active workspace, through the Rado app in `ink/`. It only reads: nothing on the device changes Rado. Rado serves it over the home Wi-Fi. Building and installing the app, and what its page shows: [ink/README.md](../ink/README.md).
+
+**Pairing** (Settings → General → *PocketBook*):
+1. Click **Pair a device**. Rado makes a pairing token, keeps it in Credential Manager, and starts listening on port 7878 of the laptop's Wi-Fi address, shown as *Laptop address*. It never listens on the VPN or a wired adapter.
+2. The first time, Windows Firewall asks whether Rado may accept connections: allow it on the network the PocketBook uses.
+3. Click **Copy config** and save the text on the PocketBook, over USB, as `system/config/rado.cfg`. It holds the laptop's address, the port and the token, one `key=value` per line. The token is on the clipboard until you copy something else, and in clipboard history (Win+V) if that is on.
+
+**Replace token** locks out the device paired before; copy the config to the device again. **Remove** deletes the token and stops Rado listening. Without a token Rado listens to nothing. When the laptop's Wi-Fi address changes, Rado moves to the new address within a minute; the config file then needs the new one.
+
+**What the device gets**, always for the active workspace: the workspace name, the counter's two numbers, the last refresh, the source error, and each row's tab, tier, title, age, whether it waits on you, and whether an agent drafted a review for it. Rado answers only `GET /v1/list`. It never sends links, settings or tokens. Row keys carry the branch name of an aggregate row. Traffic is plain HTTP on the home network.
