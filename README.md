@@ -54,6 +54,8 @@ Ticket links, more workspaces, teams and the Claude server are in [docs/setup.md
 
 ## What you see
 
+**The counter.** Click it to open the list.
+
 <p align="center"><img src="docs/screenshots/counter.png" width="70" alt="The counter showing 5, Rado's bird, then 1"></p>
 
 **The list.** One tab per section. A branch that names a ticket gets a ticket chip, and each PR its own chip. Click a row to open every PR in it, or a chip to open one.
