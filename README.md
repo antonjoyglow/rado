@@ -54,9 +54,9 @@ Ticket links, more workspaces, teams and the Claude server are in [docs/setup.md
 
 ## What you see
 
-**The counter.** Click it to open the list.
+**The counter** sits on your desktop, always on top: reviews waiting on you left of the bird, your own PRs that need work on the right. Each number's colour follows its count, from blue at 0 to red at 40; `!` means there is no token yet, or a source keeps failing. Click it to open the list.
 
-<p align="center"><img src="docs/screenshots/counter.png" width="70" alt="The counter showing 5, Rado's bird, then 1"></p>
+<p align="center"><img src="docs/screenshots/counter.png" width="640" alt="The counter in five states: 0 and 0 in blue, 5 and 1, 14 and 3 in green, 42 and 9 with the reviews number in red, and an exclamation mark beside the bird when there is no token"></p>
 
 **The list.** One tab per section. A branch that names a ticket gets a ticket chip, and each PR its own chip. Click a row to open every PR in it, or a chip to open one.
 
