@@ -98,6 +98,7 @@ function readmeSnapshot(theme, activeId = "acme") {
 }
 
 const settled = async (page) => {
+  await page.mouse.move(0, 0);
   await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(150);
 };
@@ -179,7 +180,7 @@ test.describe("README counter", () => {
         const y = Math.min(...rects.map((r) => r.top)) - 8;
         return { x, y, width: Math.max(...rects.map((r) => r.right)) + 8 - x, height: Math.max(...rects.map((r) => r.bottom)) + 8 - y };
       });
-      shots.push({ ...s, box, png: (await p.screenshot({ clip: box, omitBackground: true })).toString("base64") });
+      shots.push({ ...s, box, png: (await p.screenshot({ clip: box, omitBackground: true, animations: "disabled" })).toString("base64") });
       await p.close();
     }
 
