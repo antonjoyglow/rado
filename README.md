@@ -142,7 +142,7 @@ To install, click **Set up**: it copies `edge://extensions` (or `chrome://extens
 
 ### PocketBook
 
-A PocketBook e-reader can show what waits on you in the active workspace, through the Rado app in `ink/`. It only reads: nothing on the device changes Rado. Rado serves it over the home Wi-Fi.
+A PocketBook e-reader can show what waits on you in the active workspace, through the Rado app in `ink/`. It only reads: nothing on the device changes Rado. Rado serves it over the home Wi-Fi. Building and installing the app, and what its page shows: [ink/README.md](ink/README.md).
 
 **Pairing** (Settings → General → *PocketBook*):
 1. Click **Pair a device**. Rado makes a pairing token, keeps it in Credential Manager, and starts listening on port 7878 of the laptop's Wi-Fi address, shown as *Laptop address*. It never listens on the VPN or a wired adapter.
