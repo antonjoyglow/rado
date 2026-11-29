@@ -7,26 +7,26 @@ Rado's "what waits on me" on a PocketBook Era Color (firmware 6.10). The app onl
 
 ## Build
 
-`just build` cross-builds `target/rado-ink.app` (ARMv7, glibc 2.23) in about 7 minutes from clean. It needs zig 0.16 (`CARGO_ZIGBUILD_ZIG_PATH`, default `C:\dev\tools\zig-x86_64-windows-0.16.0\zig.exe`; keep it outside AppData), `cargo install cargo-zigbuild just`, `rustup target add armv7-unknown-linux-gnueabi` and Node. `scripts/build-device.ps1` explains the fontconfig stub and the execstack patch it applies.
+`just build` cross-builds `target/rado-ink.app` (ARMv7, glibc 2.23) in about 7 minutes from clean. It needs zig 0.16 (`CARGO_ZIGBUILD_ZIG_PATH`, default `C:\dev\tools\zig-x86_64-windows-0.16.0\zig.exe`), `cargo install cargo-zigbuild just`, `rustup target add armv7-unknown-linux-gnueabi` and Node.
 
 The built app links Slint under GPL-3.0, so it is GPL-3.0 as a whole; the crates' own source is MIT.
 
 ## Install
 
-1. **Pair** in Rado: Settings → General → *PocketBook* → **Pair a device**, then **Copy config**, and save the text as a file named `rado.cfg`. It holds `host=`, `port=` and `token=` lines.
+1. **Pair** as in the main README, "PocketBook", and save the **Copy config** text as a file named `rado.cfg`.
 2. **Copy two files** to the PocketBook over USB:
    - `target/rado-ink.app` to `applications/rado-ink.app`;
    - `rado.cfg` to `system/config/rado.cfg`.
 
-   With the PocketBook mounted on this computer, `just copy E:` copies the app. When USB storage is blocked here, `just serve target/rado-ink.app <path to rado.cfg>` offers both files on the laptop's Wi-Fi address (port 8765, links printed) for another computer on the same Wi-Fi to download and copy. Stop it with Ctrl+C, then delete every copy of `rado.cfg` but the device's: it holds the token.
+   With the PocketBook mounted on this computer, `just copy E:` copies the app. When USB storage is blocked here, `just serve <full path to rado-ink.app> <full path to rado.cfg>` offers both files on the laptop's Wi-Fi address (port 8765, links printed) for another computer on the same Wi-Fi to download and copy; Windows Firewall asks the first time whether Node may accept connections. Stop it with Ctrl+C, then delete every copy of `rado.cfg` but the device's: it holds the token.
 3. **Keep the device awake:** the app doesn't turn standby or auto power-off off yet (#185), so the device's own timers close it. Set its lock and power-off timers to the longest values or Never (Settings → Saving battery on 6.x firmware; to confirm).
 4. **Start** rado-ink from the Applications list. It turns Wi-Fi on at start if it is off.
 
-**Updating:** replace `applications/rado-ink.app`; the config stays. After **Replace token**, or when the laptop's Wi-Fi address changes, copy a fresh `rado.cfg`.
+**Updating:** replace `applications/rado-ink.app`; the config stays. After **Replace token**, or when the laptop's Wi-Fi address changes, copy a fresh `rado.cfg` and start rado-ink again: it reads the config only at start.
 
 ## How it works
 
-The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers, and after 5, 10, 20, 40 and then every 60 s while it doesn't. An unchanged list (ETag) doesn't redraw the page.
+The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers with a list, and after 5, 10, 20, 40 and then every 60 s while it doesn't (no answer, or an error). The page redraws only when what it shows changes.
 
 **Screens:**
 
@@ -39,20 +39,18 @@ The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answer
 **The list page**, top to bottom:
 
 1. The workspace name, "updated HH:MM" (Rado's last refresh) and **Exit**.
-2. Banners: "Offline, list from HH:MM" once Rado stops answering (the last list stays), and Rado's source error.
+2. Banners: "Offline, list from HH:MM" once Rado stops answering, or "`<Rado's error>` · list from HH:MM" when it answers with an error (the last list stays either way), and Rado's source error.
 3. The bubble: how many reviews wait on me, with a mood line. Green at 0 ("All clear!" when nothing waits at all), blue at 1–3, orange at 4–27, red from 28 ("Review avalanche!" from 40, where the laptop's counter turns full red). The bands are in `core/src/model.rs`.
 4. Chips: *N urgent* (red), *N new* (teal), *N yours* (amber).
 5. Tier dots, one per waiting review: red urgent, blue normal, grey low; past 30, "+N".
 6. A hint: "Tap here to mark them seen" while something is new. **Tapping the bubble area marks everything seen**; with nothing new it says "Nothing new" for 3 s.
 7. Waiting items, reviews first and then mine, ten per page: title, tags (URGENT, NEW, RE-REVIEW, YOURS, DRAFT) and age (`<1h`, `5h`, `3d`). Low-tier titles are grey; new and urgent ones bold.
-8. ‹ and › at the bottom change page, as do the arrow and page keys (the device's page-turn keys are untested).
+8. With more than one page, ‹ and › at the bottom change page, as do the arrow and page keys (the device's page-turn keys are untested).
 
 **NEW:** everything on the first list after the app starts counts as seen. An item that starts waiting later, comes back, or moves to Re-review is NEW until the bubble is tapped. Seen marks live in memory only, so restarting the app marks everything seen.
 
-The Era Color's Kaleido colour is faint, so every colour is dark and saturated, and every tag also says its meaning in words.
-
 ## Develop
 
-- `just preview` runs the page in a desktop window against `mock-rado.mjs`, which serves a copy of `fixtures/list.json` (edit it to change the list; stop the mock for the offline banner).
+- `just preview` runs the page in a desktop window (it builds with MSVC through `scripts/msvc.cmd`) against `mock-rado.mjs`, which serves `target/preview-list.json`, copied once from `fixtures/list.json`. Edit that copy while it runs to change the list; stop the mock for the offline banner.
 - `cargo test -p ink-core` runs the model's tests; CI also runs clippy for the preview and device builds.
 - The PocketBook SDK emulator setup (WSL, Docker, 8-bit grey only) is in the comments of #183.
