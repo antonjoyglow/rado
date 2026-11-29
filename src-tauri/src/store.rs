@@ -691,7 +691,7 @@ pub(crate) mod tests {
         let dir = TempDir::new("settings-path");
         let settings = Settings { active_workspace: "w1".into(), ..Settings::default() };
         store(&dir, &MemorySecrets::default()).save_settings(&settings).unwrap();
-        // Spelled out, not through settings_path: installed rado-mcp builds and the README rely on this exact place.
+        // Spelled out, not through settings_path: installed rado-mcp builds and docs/storage.md rely on this exact place.
         let read: serde_json::Value = queue::read_json_file(&dir.0.join("settings.json")).unwrap().expect("written");
         assert_eq!(read["activeWorkspace"], "w1");
     }

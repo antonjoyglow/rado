@@ -1,6 +1,5 @@
 # Sources
 
-
 - Azure DevOps and GitHub (github.com) are polled at the same time. A source is on once its token is saved. If one fails, its PRs from the last good poll stay listed and the status line names it.
 - A failing source waits before its next try: 3, 6, 12, 24, 48, then 60 minutes at the default 3-minute interval (up to an hour, or one interval if that is longer). From the second failure the status line adds *· next try 14:12*.
 - When a source rate-limits Rado and names a time, Rado waits until then, or one interval if that is longer; the status line reads *GitHub: rate limited until 14:05*. Any other failure that sends `Retry-After` (a 503, say) waits the same way and reads *Azure DevOps: HTTP 503 Service Unavailable from … until 14:05*. A rate limit that names no time waits like any failure. When Azure DevOps sends `Retry-After` on a good answer (it is near its limit), Rado's next request waits that long: up to 30 seconds inside the poll, and anything longer ends the poll as a rate limit until then. **Refresh** retries a waiting source at once, except one whose rate limit named a time. A good poll, a token save or removal, or a change to the source's settings ends the wait.

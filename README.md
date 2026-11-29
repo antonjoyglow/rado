@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/antonjoyglow/rado/releases/latest">Download</a> ·
   <a href="#install">Install</a> ·
-  <a href="docs/README.md">Docs</a> ·
+  <a href="#documentation">Docs</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -35,13 +35,13 @@ Rado is a tray app that shows the pull requests waiting for your review across A
 ## What you get
 
 - **A counter that stays out of the way.** Reviews waiting on you on the left of the bird, your own PRs that need work on the right. Always on top, drag it anywhere; it fades when the cursor comes near.
-- **A ranked list.** The top review is marked *Review next*. Required reviewers, target branch and age decide the order.
+- **A ranked list.** The top review is marked *Review next*. Required reviewers, target branch, age and more set the order.
 - **Both sources at once.** Azure DevOps and GitHub are polled together; your teams and any repos you watch count too.
 - **Workspaces.** Keep your company's Azure DevOps and Jira apart from a side project's GitHub and Linear. Switch with <kbd>Ctrl</kbd>+<kbd>←</kbd> / <kbd>Ctrl</kbd>+<kbd>→</kbd>.
 - **Ticket chips.** `ENG-42` in a branch name becomes a link to the Jira or Linear issue. No tracker token needed.
 - **Notifications** when a new review arrives or one of your PRs starts needing you.
-- **Tab names and groups** in Edge and Chrome, with an optional extension: `repo:branch`, one group per branch.
-- **Claude review agents.** `rado-mcp.exe` hands your queue to a scheduled agent that drafts reviews. It never posts.
+- **Tab names and groups** in Edge and Chrome, with an optional extension: tabs named `repo:branch`, and the PRs of one branch grouped together.
+- **[Claude review agents](docs/mcp.md).** `rado-mcp.exe` writes nothing to Azure DevOps or GitHub; it hands your queue to a scheduled agent whose prompt keeps it to drafting reviews.
 - **A PocketBook view.** Your queue on an e-reader, read-only.
 
 ## Install
@@ -53,8 +53,6 @@ Rado is a tray app that shows the pull requests waiting for your review across A
 Ticket links, more workspaces, teams and the Claude server are in [docs/setup.md](docs/setup.md).
 
 ## What you see
-
-**The counter.** Left of the bird: reviews waiting on you. Right: your own PRs that need work. Click it to open the list.
 
 <p align="center"><img src="docs/screenshots/counter.png" width="70" alt="The counter showing 5, Rado's bird, then 1"></p>
 
@@ -70,28 +68,18 @@ Ticket links, more workspaces, teams and the Claude server are in [docs/setup.md
     <td><img src="docs/screenshots/second-workspace.png" width="400" alt="The list for a GitHub workspace, with a PR linked to a Linear ticket"></td>
   </tr>
   <tr>
-    <th>Settings → General</th>
+    <th>Settings → Workspaces</th>
     <th>Settings → Counter</th>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/settings-general.png" width="400" alt="Settings, General tab in the light theme"></td>
+    <td><img src="docs/screenshots/settings-workspaces.png" width="400" alt="Settings, Workspaces tab"></td>
     <td><img src="docs/screenshots/settings-counter.png" width="400" alt="Settings, Counter tab with a live preview"></td>
   </tr>
 </table>
 
-## Review agents
-
-Register the server with Claude Code, and a scheduled agent can read your queue and draft reviews:
-
-```
-claude mcp add --scope user rado -- "%LOCALAPPDATA%\Rado\rado-mcp.exe"
-```
-
-That is for cmd; the PowerShell form is in [docs/setup.md](docs/setup.md). The tools, the data they return and an hourly GitHub review agent are in [docs/mcp.md](docs/mcp.md).
-
 ## Status
 
-Rado is a one-maintainer project. Not verified yet: the SmartScreen prompt on a fresh download, a fine-grained GitHub token, and a scheduled agent drafting a real PR.
+Rado is a one-maintainer project. Not verified yet: the SmartScreen prompt on a fresh download, a fine-grained GitHub token in place of a classic one, and a scheduled agent drafting a real PR.
 
 ## Documentation
 

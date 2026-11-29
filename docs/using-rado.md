@@ -2,29 +2,12 @@
 
 What the counter, the list, ranking, workspaces, trackers and settings do, in detail.
 
-## The basics
-
-**The counter.** Left of the bird: reviews waiting on you. Right: your own PRs that need work. Click it to open the list; drag it anywhere.
-
-**The list.** One tab per section; the top-ranked review is marked *Review next*. A row whose branch names a ticket gets a ticket chip (`ENG-42`), and each PR gets its own chip; a hollow chip is a PR on the same branch that you aren't asked to review (Azure DevOps only). Click a row to open every PR in it, or a chip to open one.
-
-**Switching workspaces.** Click the workspace chip, or press **Ctrl+←** / **Ctrl+→** in the list.
-
-**Another workspace.** Its own list, here a GitHub PR (`#88`) linked to a Linear ticket.
-
-**Settings → Workspaces** (⚙ in the header). Sources, watched repos, tracker and team keys for each workspace.
-
-**Settings → General.** Check every (polling interval), text size, list width and height, theme (shown: *Light*), browser, notifications and start with Windows.
-
-**Settings → Counter.** A live preview, a colour for each number (heat by default) and for the logo, opacity at rest and near the cursor, and size. **Reset to default** brings back the default look.
-
-**The tray icon.** Left-click opens the list. Right-click for **Show reviews**, **Refresh now** and **Quit**.
-
 ## Counter
 
 - `reviews`, Rado's bird, `mine`; the bird is white by default. *Reviews* are the review rows waiting on you; *mine* are the rows of your own PRs with a rejection, a waiting-for-author vote or an open thread, not all your open PRs.
 - By default each number is coloured by count (*Heat*): blue at 0, then cyan, green, yellow and orange, up to red at 40 or more.
 - `!` and the bird, with no mine number: the active workspace has no token, or a source is failing and the list is older than two refreshes (or that source never loaded). The tooltip starts with the active workspace's name and ends with when the list was last checked. The list's age is the oldest of its sources, so one failing source isn't hidden by another's fresh answer.
+- **Tray icon:** left-click opens the list; right-click shows **Show reviews**, **Refresh now** and **Quit**.
 - Always on top. By default it sits at 55% opacity and fades to 8% when the cursor comes within 15% of its bounds. It starts at the bottom right of the primary screen, 12 px from the edges, and reopens where you left it, moved back on screen if it would stick out.
 - **Settings → Counter** changes its look; each change saves as you pick it.
   - *Reviews number* and *Mine number*: **Heat**, a swatch, the colour picker or a typed hex colour. *Logo* (the bird and the `!`): the same without Heat. Settings saved by 0.9.0 keep their braces colour as the logo colour.
@@ -42,7 +25,7 @@ What the counter, the list, ranking, workspaces, trackers and settings do, in de
 - The list reopens on the tab you last chose. Before you choose one, it opens the first of *Review*, *Re-review* and *Mine* that had rows at start. Each tab keeps its scroll position.
 - *Mine* is grouped by branch, newest first. You get a notification when one of your PRs starts needing you.
 - **Review next:** the top-ranked review's details start with *Review next*, its card gets an accent tint with arcs in the corner, and its tab gets a dot. Rows you opened since Rado started move behind the others; once you've opened them all, it marks the one you opened longest ago.
-- **Rows:** PRs with the same source branch in different repos form one row (*N PRs · branch*), titled and placed by their highest-ranked PR, with summed approvals and comments. GitHub and Azure DevOps PRs never share a row. PR chips read `repo !n` (Azure DevOps) or `repo #n` (GitHub).
+- **Rows:** PRs with the same source branch in different repos form one row (*N PRs · branch*), titled and placed by their highest-ranked PR, with summed approvals and comments. GitHub and Azure DevOps PRs never share a row. A hollow chip is a PR on the same branch that you aren't asked to review (Azure DevOps only). PR chips read `repo !n` (Azure DevOps) or `repo #n` (GitHub).
 - **Row details:** `✓ n` approved, `✗ n` rejected or waiting for author, `n comments` and `m open` (system threads such as votes and pushes don't count), *required*, *draft*, and `→ <target>` when it merges into `master`, `main`, `qa` or `release`. On the right: *opened* and *active* (the latest push, vote, comment, reviewer or status change; activity in the first five minutes counts as opening). An aggregate uses its earliest PR's opening and its latest activity. Hover the details for each PR's exact times.
 - **Draft ready** follows a PR's chip when a review agent has marked it drafted at its current commit through the [MCP server](mcp.md). If the agent recorded a link, it is a button that opens the draft in your browser, and its hover text names the site; otherwise it is plain text. Rado reads the marks at each poll, so a new one shows after the next refresh, and a push since the draft removes it.
 - Under the last row, *That's all N* and when Rado last checked.
@@ -72,6 +55,8 @@ One score per PR. Needs review: 50; re-review: 45. Required: +25. Target `master
 - With **team keys** set, only those keys count, in any case, at the start of the branch or after `/`, `-` or `_`. `hoo-312-ranks` gives HOO-312 and `claude/hoo-342-343-panels` gives HOO-342; `sprint-3` gives nothing.
 
 ## Settings
+
+<img src="screenshots/settings-general.png" width="560" alt="Settings, General tab in the light theme">
 
 ⚙ in the list's header. *Workspaces* holds each workspace's sources and tracker, **Make active** and **Delete workspace…**. *General* holds what all workspaces share: **Check every** (polling), text size (80–150%, chips for 90, 100, 115 and 130%, − / + by 5%; larger text makes the tab strip scroll sideways), list width and height, theme, browser, notifications, start with Windows and [PocketBook](pocketbook.md) pairing. *Counter* holds the counter's colours, opacity and size (see [Counter](#counter)). Settings reopen on the tab you last chose, or on *Workspaces* when the active workspace has no token.
 
