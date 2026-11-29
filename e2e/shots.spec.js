@@ -2,7 +2,7 @@ import { test } from "@playwright/test";
 import { open } from "./harness.js";
 import { snapshot, item, member } from "./fixtures.js";
 
-// Screenshots for looking at, not assertions: `npm run shots` writes them to shots/ and re-shoots the README's list.
+// Screenshots for looking at, not assertions: `npm run shots` writes them to shots/ and re-shoots the README's list in both themes.
 test.skip(process.env.SHOTS !== "1", "run with npm run shots");
 
 const iso = (hours) => new Date(Date.now() - hours * 3600_000).toISOString();
@@ -52,5 +52,8 @@ test.describe("README", () => {
   test.use({ viewport: { width: 640, height: 447 }, deviceScaleFactor: 2 });
   test("the review list", async ({ page }) => {
     await shoot(page, "dark", "docs/screenshots/review-list.png");
+  });
+  test("the review list, light", async ({ page }) => {
+    await shoot(page, "light", "docs/screenshots/review-list-light.png");
   });
 });
