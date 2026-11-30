@@ -42,7 +42,7 @@ Rado is a tray app that shows the pull requests waiting for your review across A
 - **Notifications** when a new review arrives or one of your PRs starts needing you.
 - **Tab names and groups** in Edge and Chrome, with an optional extension: tabs named `repo:branch`, and the PRs of one branch grouped together.
 - **[Claude review agents](docs/mcp.md).** `rado-mcp.exe` writes nothing to Azure DevOps or GitHub; it hands your queue to a scheduled agent whose prompt keeps it to drafting reviews.
-- **A PocketBook view.** Your queue on an e-reader, read-only.
+- **A PocketBook view.** What waits on you, on an e-reader; tap an item to open it on the laptop or hide it.
 
 ## Install
 

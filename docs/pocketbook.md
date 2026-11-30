@@ -1,6 +1,6 @@
 # PocketBook
 
-A PocketBook e-reader can show what waits on you in the active workspace, through the Rado app in `ink/`. It only reads: nothing on the device changes Rado. Rado serves it over the home Wi-Fi. Building and installing the app, and what its page shows: [ink/README.md](../ink/README.md).
+A PocketBook e-reader can show what waits on you in the active workspace, through the Rado app in `ink/`, and act on one: open it on the laptop, or hide it. Rado serves it over the home Wi-Fi. Building and installing the app, and what its page shows: [ink/README.md](../ink/README.md).
 
 **Pairing** (Settings → General → *PocketBook*):
 1. Click **Pair a device**. Rado makes a pairing token, keeps it in Credential Manager, and starts listening on port 7878 of the laptop's Wi-Fi address, shown as *Laptop address*. It never listens on the VPN or a wired adapter.
@@ -9,4 +9,6 @@ A PocketBook e-reader can show what waits on you in the active workspace, throug
 
 **Replace token** locks out the device paired before; copy the config to the device again. **Remove** deletes the token and stops Rado listening. Without a token Rado listens to nothing. When the laptop's Wi-Fi address changes, Rado moves to the new address within a minute; the config file then needs the new one.
 
-**What the device gets**, always for the active workspace: the workspace name, the counter's two numbers, the last refresh, the source error, and each row's tab, tier, title, age, whether it waits on you, and whether an agent drafted a review for it. Rado answers only `GET /v1/list`. It never sends links, settings or tokens. Row keys carry the branch name of an aggregate row. Traffic is plain HTTP on the home network.
+**What the device gets**, always for the active workspace: the workspace name, the counter's two numbers, the last refresh, the source error, and each row's tab, tier, title, ticket key, age, whether it waits on you, whether it holds a PR of yours, and whether an agent drafted a review for it and that draft has a link. It never sends links, settings or tokens. Row keys carry the branch name of an aggregate row. Traffic is plain HTTP on the home network.
+
+**What the device can do**, each through the same code as the list window: open a row's PRs in the browser chosen in settings with the tab-group tag, its ticket or its agent's draft; hide a row (*Not mine* or *Hide*); and refresh now. The device sends only a row's key: Rado looks the row up in its current list, answers "That row is gone; refresh the list" when it isn't there, and takes every link from its own data. Anyone who has the token, including someone who reads it off the home Wi-Fi, can therefore also open those links on the laptop and hide rows; **Replace token** locks them out.
