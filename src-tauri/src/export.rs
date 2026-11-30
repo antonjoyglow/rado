@@ -58,8 +58,9 @@ pub fn queue(items: &[ReviewItem], sources: &Sources, urls: &HashMap<i64, String
             source_commit: r.source_commit.clone(),
             mention: item.mention.as_ref().map(|m| QueuedMention { by: m.by.clone(), at: m.at }),
         };
-        // The same branch name on two providers is two changes, and on GitHub under two owners too (`patch-1`).
-        let same_change = |first: &QueuedPr| first.provider == provider && (provider == AZURE_DEV_OPS || first.project == entry.project);
+        // The same branch name on two providers is two changes, and on GitHub under two owners too.
+        let joinable = !crate::group::shared_name(&item.branch);
+        let same_change = |first: &QueuedPr| joinable && first.provider == provider && (provider == AZURE_DEV_OPS || first.project == entry.project);
         match branches.iter_mut().find(|b| b.branch == item.branch && same_change(&b.prs[0])) {
             Some(b) => b.prs.push(entry),
             None => branches.push(Branch { branch: item.branch.clone(), prs: vec![entry] }),
@@ -203,9 +204,25 @@ mod tests {
     fn queue_gitHubSameBranchUnderTwoOwners_isTwoBranches() {
         let other = QueueRef { project: "other".into(), repo_id: "other/web".into(), ..github_ref(false) };
         let refs = vec![(9_000_001, github_ref(false)), (9_000_002, other)];
-        let items = vec![on_github(9_000_001, "patch-1", ReviewState::NeedsReview), on_github(9_000_002, "patch-1", ReviewState::NeedsReview)];
+        let items = vec![on_github(9_000_001, "fix-typo", ReviewState::NeedsReview), on_github(9_000_002, "fix-typo", ReviewState::NeedsReview)];
 
         assert_eq!(queue(&items, &sources(None, Some(refs)), &HashMap::new(), &ctx()).branches.len(), 2);
+    }
+
+    #[test]
+    fn queue_sharedBranchNameInTwoRepos_isTwoBranches() {
+        let refs = [(1, "c1"), (2, "c2"), (3, "c3"), (4, "c4")].map(|(id, commit)| (id, ado_ref(id, commit)));
+        let items = vec![
+            item(1, "dev", ReviewState::NeedsReview, 60),
+            item(2, "dev", ReviewState::NeedsReview, 50),
+            item(3, "feat", ReviewState::NeedsReview, 40),
+            item(4, "feat", ReviewState::NeedsReview, 30),
+        ];
+
+        let q = queue(&items, &sources(Some(refs.to_vec()), None), &HashMap::new(), &ctx());
+
+        let shape: Vec<(&str, Vec<i64>)> = q.branches.iter().map(|b| (b.branch.as_str(), b.prs.iter().map(|p| p.pr_id).collect())).collect();
+        assert_eq!(shape, vec![("dev", vec![1]), ("dev", vec![2]), ("feat", vec![3, 4])]);
     }
 
     #[test]
