@@ -305,6 +305,18 @@ pub struct Loaded {
 
 pub type Hidden = HashMap<i64, Option<Provider>>;
 
+/// A poll's queue, ready to write.
+pub struct QueueWrite {
+    path: PathBuf,
+    queue: Queue,
+}
+
+impl QueueWrite {
+    pub fn save(&self) -> Result<(), String> {
+        queue::write_json_atomic(&self.path, &self.queue)
+    }
+}
+
 pub struct Store {
     /// Settings, workspaces and the queue `rado-mcp` reads: one folder, so both binaries agree on the layout.
     data_dir: PathBuf,
@@ -505,9 +517,13 @@ impl Store {
         self.write_in(id, VOTES_ORGANIZATION_FILE, &organization)
     }
 
-    /// For the MCP server (`rado-mcp`), which reads it and never touches the PAT.
-    pub fn save_queue(&self, id: &str, queue: &Queue) -> Result<(), String> {
-        self.write_in(id, queue::QUEUE_FILE, queue)
+    /// The queue for the MCP server (`rado-mcp`), which reads it and never touches the PAT, to be written once the
+    /// state lock is released. The folder is made now: a workspace deleted before the write then fails it rather than
+    /// leaving a folder behind.
+    pub fn queue_write(&self, id: &str, queue: Queue) -> Result<QueueWrite, String> {
+        let dir = self.workspace_dir(id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(QueueWrite { path: dir.join(queue::QUEUE_FILE), queue })
     }
 
     /// The PRs `rado-mcp` marked drafted at the commit `commits` gives them, with the draft's link. Read only: a
@@ -974,7 +990,7 @@ pub(crate) mod tests {
         let dir = TempDir::new("remove-queue");
         let secrets = MemorySecrets::with(&[]);
         let store = store(&dir, &secrets);
-        store.save_queue("a1", &queue::tests::queue(vec![])).unwrap();
+        store.queue_write("a1", queue::tests::queue(vec![])).and_then(|q| q.save()).unwrap();
 
         store.remove_queue("a1").unwrap();
         store.remove_queue("a1").unwrap();
