@@ -28,6 +28,10 @@ struct WorkspaceState {
     /// The listed PRs an agent drafted at their head commit, with the draft's link; read at each poll.
     agent_drafts: HashMap<i64, Option<String>>,
     memory: VoteMemory,
+    /// `memory` as last saved, so an unchanged poll doesn't rewrite votes.json and a failed save is tried again.
+    saved_memory: VoteMemory,
+    /// Why the queue couldn't be written; apart from `error`, which each poll rebuilds before the queue is written.
+    queue_error: Option<String>,
     hidden: HashSet<i64>,
     /// The organization `memory` and the Azure DevOps hidden PRs belong to, once one answered in this run: ahead of
     /// the saved record while saving it fails.
@@ -86,6 +90,11 @@ impl Backoff {
     }
 }
 
+/// A failed save for the status line; `error` names the file.
+fn not_saved(error: &str) -> String {
+    format!("Couldn't save {error}")
+}
+
 /// `at` as the user's local `hh:mm`, with "tomorrow" when it isn't today (a wait is at most a day).
 fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let (at, now) = (at.with_timezone(&chrono::Local), now.with_timezone(&chrono::Local));
@@ -96,8 +105,10 @@ fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 impl WorkspaceState {
     fn load(store: &Store, id: &str) -> Self {
         let hidden = store.hidden(id);
+        let memory = store.memory(id);
         Self {
-            memory: store.memory(id),
+            saved_memory: memory.clone(),
+            memory,
             hidden: hidden.keys().copied().collect(),
             hidden_source: hidden.into_iter().filter_map(|(id, source)| Some((id, source?))).collect(),
             ..Self::default()
@@ -179,13 +190,15 @@ pub struct Ticket {
     pub held: HashSet<Provider>,
 }
 
-/// What a filed poll asks the app to show.
+/// What a filed poll asks the app to show, and the queue it asks the app to write.
 #[derive(Default)]
 pub struct Outcome {
     /// Newly waiting on me since the workspace's last poll.
     pub fresh: Vec<ReviewItem>,
     /// Whether to raise a notification for `fresh`, per the settings.
     pub notify: bool,
+    /// Written after the state lock is released, since it is written on every poll; `queue_saved` takes the result.
+    pub queue: Option<store::QueueWrite>,
 }
 
 /// What a general settings save changed that only the app's windows can act on.
@@ -266,7 +279,7 @@ impl Session {
             items,
             last_refreshed: self.ws.last_refreshed,
             polling: self.polling,
-            error: self.ws.error.clone(),
+            error: [&self.ws.error, &self.ws.queue_error].into_iter().flatten().cloned().reduce(|a, b| format!("{a} · {b}")),
             has_pat: saved.pat,
             has_github_token: saved.github_token,
             settings: self.settings.clone(),
@@ -354,6 +367,7 @@ impl Session {
             ws.related.clear();
             ws.source_refreshed.clear();
             ws.last_refreshed = None;
+            ws.queue_error = None;
             // Without the file the MCP server says to add a token, rather than reporting an empty queue.
             let _ = self.store.remove_queue(&workspace.id);
             ws.error = Some("Add an Azure DevOps PAT or a GitHub token to this workspace in settings".into());
@@ -393,26 +407,47 @@ impl Session {
         self.ws.backoff.values().map(|b| b.until).filter(|at| *at > now).min()
     }
 
-    /// Files a poll's result under the active workspace and saves what it changed. Nothing happens when the poll is
-    /// stale: a switch, a new token or a changed source since `generation` was handed out.
+    /// Files a poll's result under the active workspace and saves what it changed, except the queue, which the
+    /// outcome carries. Nothing happens when the poll is stale: a switch, a new token or a changed source since
+    /// `generation` was handed out. A failed save is named in the status line.
     pub fn apply_poll(&mut self, generation: u64, ado: Poll<ado::Fetched>, github: Poll<github::Fetched>, now: DateTime<Utc>) -> Outcome {
         let Some(applied) = self.file_poll(generation, ado, github, now) else { return Outcome::default() };
         let id = &self.settings.active_workspace;
-        let mut saved = true;
-        if let Some(memory) = &applied.memory {
-            saved &= self.store.save_memory(id, memory).is_ok();
+        let mut failed = Vec::new();
+        if let Some(memory) = applied.memory {
+            match self.store.save_memory(id, &memory) {
+                Ok(()) => self.ws.saved_memory = memory,
+                Err(e) => failed.push(e),
+            }
         }
-        if let Some(hidden) = &applied.hidden {
-            saved &= self.store.save_hidden(id, hidden).is_ok();
-        }
-        if let Some(queue) = &applied.queue {
-            let _ = self.store.save_queue(id, queue);
+        if let Some(hidden) = &applied.hidden
+            && let Err(e) = self.store.save_hidden(id, hidden)
+        {
+            failed.push(e);
         }
         // Only after the files it vouches for: otherwise the old organization's votes would pass for the new one's.
-        if let Some(organization) = applied.organization.as_ref().filter(|_| saved) {
-            let _ = self.store.save_vote_organization(id, organization);
+        if let Some(organization) = applied.organization.as_ref().filter(|_| failed.is_empty())
+            && let Err(e) = self.store.save_vote_organization(id, organization)
+        {
+            failed.push(e);
         }
-        applied.outcome
+        let mut outcome = applied.outcome;
+        if let Some(queue) = applied.queue {
+            match self.store.queue_write(id, queue) {
+                Ok(write) => outcome.queue = Some(write),
+                Err(e) => self.ws.queue_error = Some(not_saved(&e)),
+            }
+        }
+        let ws = &mut self.ws;
+        ws.error = ws.error.take().into_iter().chain(failed.iter().map(|e| not_saved(e))).reduce(|a, b| format!("{a} · {b}"));
+        outcome
+    }
+
+    /// Takes the result of writing the queue of the poll filed at `generation`; ignored once that poll is stale.
+    pub fn queue_saved(&mut self, generation: u64, saved: Result<(), String>) {
+        if self.generation == generation {
+            self.ws.queue_error = saved.err().map(|e| not_saved(&e));
+        }
     }
 
     fn file_poll(&mut self, generation: u64, ado: Poll<ado::Fetched>, github: Poll<github::Fetched>, now: DateTime<Utc>) -> Option<Applied> {
@@ -515,7 +550,7 @@ impl Session {
                         missing.push(export::source_name(provider).to_string());
                     }
                     // Only Azure DevOps keeps a vote memory; its digest has just updated it.
-                    if provider == Provider::Ado {
+                    if provider == Provider::Ado && ws.memory != ws.saved_memory {
                         applied.memory = Some(ws.memory.clone());
                     }
                     score::attach_threads(&mut poll.items, &poll.threads, &previous(provider), now);
@@ -938,10 +973,15 @@ pub(crate) mod tests {
         (s, dir)
     }
 
-    /// Files a GitHub poll listing `prs` at the current generation and returns the ids it would announce.
+    /// Files a GitHub poll listing `prs` at the current generation, writes its queue as the app does, and returns the
+    /// ids it would announce.
     fn poll(s: &mut Session, prs: &[i64]) -> HashSet<i64> {
         let generation = s.generation;
-        s.apply_poll(generation, Poll::Off, github(prs), Utc::now()).fresh.iter().map(|i| i.id).collect()
+        let outcome = s.apply_poll(generation, Poll::Off, github(prs), Utc::now());
+        if let Some(queue) = &outcome.queue {
+            s.queue_saved(generation, queue.save());
+        }
+        outcome.fresh.iter().map(|i| i.id).collect()
     }
 
     /// Files a poll at the current generation and returns what it would save.
@@ -1914,6 +1954,57 @@ pub(crate) mod tests {
         assert!(outcome.fresh.is_empty());
         assert!(s.ws.memory.contains_key(&101), "a vote reset to 0 in a stale answer must not forget the vote");
         assert!(s.store.memory("a").is_empty(), "nor save anything");
+    }
+
+    #[test]
+    fn applyPoll_unchangedVotes_leaveVotesJsonAlone_untilAVoteChanges() {
+        let Fixture { mut s, dir, .. } = two_workspaces("votes-unchanged");
+        apply_ado(&mut s, approved_101());
+        let votes = queue::workspace_dir(&dir.0, "a").join("votes.json");
+        std::fs::remove_file(&votes).expect("the first answer saved my vote");
+        apply_ado(&mut s, approved_101());
+        assert!(!votes.exists(), "the same answer saves nothing");
+        apply_ado(&mut s, ado(vec![ado_pr(101, "c", Some(5))]));
+        assert_eq!(s.store.memory("a")[&101].vote, 5);
+    }
+
+    #[test]
+    fn applyPoll_votesNotSaved_saysSoInTheStatusLine_andTriesAgainNextPoll() {
+        let Fixture { mut s, dir, .. } = two_workspaces("votes-unsaved");
+        // A folder where votes.json goes: saving fails.
+        let votes = queue::workspace_dir(&dir.0, "a").join("votes.json");
+        std::fs::create_dir_all(&votes).expect("folder");
+        apply_ado(&mut s, approved_101());
+        let error = s.status().error.expect("a status line");
+        assert!(error.starts_with("Couldn't save ") && error.contains("votes.json"), "{error}");
+
+        std::fs::remove_dir(&votes).expect("removed");
+        apply_ado(&mut s, approved_101());
+        assert_eq!((s.store.memory("a")[&101].commit.as_str(), s.status().error), ("sha1", None));
+    }
+
+    #[test]
+    fn queueSaved_failure_staysInTheStatusLineUntilAQueueIsWritten() {
+        let Fixture { mut s, dir, .. } = two_workspaces("queue-unsaved");
+        let generation = s.generation;
+        let outcome = s.apply_poll(generation, Poll::Off, github(&[7]), Utc::now());
+        assert!(outcome.queue.is_some() && !queue::workspace_dir(&dir.0, "a").join(queue::QUEUE_FILE).exists(), "the queue is left to the caller");
+        s.queue_saved(generation, Err("queue.json: denied".into()));
+        assert_eq!(s.status().error.as_deref(), Some("Couldn't save queue.json: denied"));
+        s.apply_poll(generation, Poll::Off, github(&[7]), Utc::now());
+        assert_eq!(s.status().error.as_deref(), Some("Couldn't save queue.json: denied"), "a poll doesn't hide it before its queue is written");
+        s.queue_saved(generation, Ok(()));
+        assert_eq!(s.status().error, None);
+    }
+
+    #[test]
+    fn queueSaved_afterASwitch_isNotShownOnTheWorkspaceSwitchedTo() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("queue-unsaved-switch");
+        let generation = s.generation;
+        s.apply_poll(generation, Poll::Off, github(&[7]), Utc::now());
+        s.switch("b").expect("switched");
+        s.queue_saved(generation, Err("queue.json: denied".into()));
+        assert_eq!(s.status().error, None);
     }
 
     #[test]
