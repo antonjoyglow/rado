@@ -38,7 +38,7 @@ Rado is a tray app that shows the pull requests waiting for your review across A
 - **A ranked list.** The top review is marked *Review next*. Required reviewers, target branch, age and more set the order.
 - **Both sources at once.** Azure DevOps and GitHub are polled together; your teams and any repos you watch count too.
 - **Workspaces.** Keep your company's Azure DevOps and Jira apart from a side project's GitHub and Linear. Switch with <kbd>Ctrl</kbd>+<kbd>←</kbd> / <kbd>Ctrl</kbd>+<kbd>→</kbd>.
-- **Ticket chips.** `ENG-42` in a branch name becomes a link to the Jira or Linear issue. No tracker token needed.
+- **Ticket chips.** `ENG-42` in a branch name becomes a link to the Jira or Linear issue once `ENG` is one of the workspace's team keys. No tracker token needed.
 - **Notifications** when a new review arrives or one of your PRs starts needing you.
 - **Tab names and groups** in Edge and Chrome, with an optional extension: tabs named `repo:branch`, and the PRs of one branch grouped together.
 - **[Claude review agents](docs/mcp.md).** `rado-mcp.exe` writes nothing to Azure DevOps or GitHub; it hands your queue to a scheduled agent whose prompt keeps it to drafting reviews.
