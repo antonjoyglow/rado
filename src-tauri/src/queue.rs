@@ -22,7 +22,8 @@ pub const MAX_DRAFT_URL: usize = 2048;
 const SETTINGS_FILE: &str = "settings.json";
 /// The queue file's schema. Bump it only for a change an older `rado-mcp` would misread: readers ignore fields they
 /// don't know, so an added field needs no bump.
-pub const QUEUE_SCHEMA: u32 = 1;
+/// 2 (0.13.0): PRs with a `mention`, which a schema-1 reader would take for reviews, and drafts marked by mention.
+pub const QUEUE_SCHEMA: u32 = 2;
 
 /// Letters, digits and dashes only, so an id read from a hand-edited file can't point outside the data folder.
 pub fn is_workspace_id(id: &str) -> bool {
@@ -39,7 +40,7 @@ pub fn workspace_dir(root: &Path, id: &str) -> PathBuf {
     root.join("workspaces").join(id)
 }
 
-/// The PRs waiting on my review at the last successful poll: not hidden, and not my own.
+/// The PRs waiting on my review or my reply to a mention at the last successful poll; not hidden.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Queue {
@@ -88,7 +89,8 @@ pub struct QueuedPr {
     pub title: String,
     pub author: String,
     pub target: String,
-    /// `needsReview`, or `reReview` when there are new pushes since my vote.
+    /// `needsReview`, or `reReview` when there are new pushes since my vote. With a `mention`, also `mentioned` (a PR
+    /// I'm not on), `approved`, `waitingOnAuthor` or `mine`.
     pub state: String,
     pub tier: String,
     pub score: i32,
@@ -98,6 +100,16 @@ pub struct QueuedPr {
     pub source_commit: Option<String>,
     /// The source commit when I last voted; set for a re-review, so only the changes since then need a look.
     pub last_voted_commit: Option<String>,
+    /// Someone mentioned me after my latest comment on the PR: a reply waits on me.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<QueuedMention>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedMention {
+    /// Their GitHub login, or Azure DevOps display name.
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 pub const AZURE_DEV_OPS: &str = "azureDevOps";
@@ -142,7 +154,23 @@ fn branches_where(queue: &Queue, keep: impl Fn(&QueuedPr) -> bool) -> Vec<Branch
 }
 
 fn is_drafted(pr: &QueuedPr, drafts: &Drafts) -> bool {
-    pr.source_commit.as_ref().is_some_and(|c| drafts.get(&pr.pr_id) == Some(c))
+    pr.source_commit.as_ref().is_some_and(|c| drafts.get(&pr.pr_id) == Some(&draft_mark(c, pr.mention.as_ref().map(|m| m.at))))
+}
+
+/// What a draft is recorded under: the commit, and for a PR with a mention also the mention's time, so a later
+/// mention brings the PR back without a push.
+pub fn draft_mark(commit: &str, mentioned: Option<DateTime<Utc>>) -> String {
+    match mentioned {
+        Some(at) => format!("{commit}{MENTION_MARK}{}", at.timestamp()),
+        None => commit.to_string(),
+    }
+}
+
+const MENTION_MARK: &str = " mention ";
+
+/// Whether a recorded mark is a draft of `commit`, with or without a mention.
+pub fn marks_commit(mark: &str, commit: &str) -> bool {
+    mark.strip_prefix(commit).is_some_and(|rest| rest.is_empty() || rest.starts_with(MENTION_MARK))
 }
 
 /// Records a draft as the newest mark and forgets the oldest past `MAX_DRAFTS`. A PR that leaves the queue keeps its
@@ -185,13 +213,14 @@ pub fn prune_links(links: &mut DraftLinks, drafts: &Drafts) {
     links.retain(|id, link| drafts.get(id) == Some(&link.commit));
 }
 
-/// The PRs drafted at the commit `commits` gives them, with the draft's link when it has a valid one.
-pub fn agent_drafts(commits: &HashMap<i64, String>, drafts: &Drafts, links: &DraftLinks) -> HashMap<i64, Option<String>> {
-    commits
+/// The PRs drafted at the mark `marks` gives them (`draft_mark`), with the draft's link when it has a valid one. A
+/// reply drafted while a mention waited is no longer shown once it is answered.
+pub fn agent_drafts(marks: &HashMap<i64, String>, drafts: &Drafts, links: &DraftLinks) -> HashMap<i64, Option<String>> {
+    marks
         .iter()
-        .filter(|(id, commit)| drafts.get(*id) == Some(*commit))
-        .map(|(id, commit)| {
-            let url = links.get(id).filter(|l| &l.commit == commit && is_draft_url(&l.url)).map(|l| l.url.clone());
+        .filter(|(id, mark)| drafts.get(*id) == Some(*mark))
+        .map(|(id, mark)| {
+            let url = links.get(id).filter(|l| &l.commit == mark && is_draft_url(&l.url)).map(|l| l.url.clone());
             (*id, url)
         })
         .collect()
@@ -270,6 +299,7 @@ pub(crate) mod tests {
             required: false,
             source_commit: Some(commit.into()),
             last_voted_commit: None,
+            mention: None,
         }
     }
 
@@ -305,7 +335,7 @@ pub(crate) mod tests {
         let q = queue(vec![branch("a", vec![pr(1, "c1")])]);
         let json = serde_json::to_string(&q).unwrap();
 
-        assert!(json.contains(r#""schemaVersion":1"#), "{json}");
+        assert!(json.contains(&format!(r#""schemaVersion":{QUEUE_SCHEMA}"#)), "{json}");
         let old: QueueBeforeSchema = serde_json::from_str(&json).unwrap();
         assert_eq!((old.refreshed, old.branches), (q.refreshed, q.branches));
     }
@@ -338,6 +368,32 @@ pub(crate) mod tests {
         let drafts = Drafts::from([(1, "c1".to_string())]);
 
         assert_eq!(pending(&q, &drafts), q.branches);
+    }
+
+    #[test]
+    fn pending_mentionSinceTheDraft_comesBackWithoutAPush() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let mentioned = |when: &str| QueuedPr { mention: Some(QueuedMention { by: "ann".into(), at: at(when) }), ..pr(1, "c1") };
+        let q = |when: &str| queue(vec![branch("a", vec![mentioned(when)])]);
+        let replied_to_first = Drafts::from([(1, draft_mark("c1", Some(at("2026-11-10T08:00:00Z"))))]);
+
+        assert!(pending(&q("2026-11-10T08:00:00Z"), &replied_to_first).is_empty());
+        assert_eq!(pending(&q("2026-11-10T08:30:00Z"), &replied_to_first).len(), 1, "a later mention");
+        assert_eq!(pending(&q("2026-11-10T08:00:00Z"), &Drafts::from([(1, "c1".to_string())])).len(), 1, "a review drafted before the mention");
+        let answered = queue(vec![branch("a", vec![pr(1, "c1")])]);
+        assert_eq!(pending(&answered, &replied_to_first).len(), 1, "a reply's draft isn't the review's");
+        let links = DraftLinks::from([(1, link(&replied_to_first[&1], "https://example.com/d"))]);
+        let marks = HashMap::from([(1, replied_to_first[&1].clone())]);
+        assert_eq!(agent_drafts(&marks, &replied_to_first, &links), HashMap::from([(1, Some("https://example.com/d".to_string()))]));
+        assert!(agent_drafts(&HashMap::from([(1, "c1".to_string())]), &replied_to_first, &links).is_empty());
+    }
+
+    #[test]
+    fn marksCommit_plainOrWithAMention_butNotALongerCommit() {
+        assert!(marks_commit("c1", "c1"));
+        assert!(marks_commit(&draft_mark("c1", Some(Utc::now())), "c1"));
+        assert!(!marks_commit("c12", "c1"));
+        assert!(!marks_commit("c1", "c12"));
     }
 
     #[test]

@@ -3,5 +3,6 @@
 /**
  * Where a PR stands for me. `mine`: a PR I opened, shown for its review progress and never counted as waiting on me.
  * `stale`: a review with no activity for `STALE_AFTER_DAYS`, out of the count until something happens on it.
+ * `mentioned`: listed only because someone mentioned me and I haven't replied since (GitHub; see `Mention`).
  */
-export type ReviewState = "needsReview" | "reReview" | "waitingOnAuthor" | "approved" | "mine" | "stale";
+export type ReviewState = "needsReview" | "reReview" | "waitingOnAuthor" | "approved" | "mine" | "stale" | "mentioned";

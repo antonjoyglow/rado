@@ -37,7 +37,8 @@ export function heat(count: number): string {
  * never-opened rows first in rank order. `openedAt` maps a row key to when you last opened it.
  */
 export function nextReview(items: ReviewItem[], openedAt: ReadonlyMap<string, number>): ReviewItem | null {
-  const reviews = items.filter((i) => i.actionable && i.state !== "mine");
+  // Only reviews: a row waiting on a reply to a mention isn't one, even beside a review.
+  const reviews = items.filter((i) => i.actionable && (i.state === "needsReview" || i.state === "reReview"));
   const opened = (i: ReviewItem) => openedAt.get(i.key) ?? 0;
   return reviews.reduce<ReviewItem | null>((best, i) => (best === null || opened(i) < opened(best) ? i : best), null);
 }
@@ -122,6 +123,7 @@ export function rowFacts(item: ReviewItem): RowFact[] {
   const facts: (RowFact | false | null)[] = [
     ...(item.members.length > 1 ? [{ text: `${item.members.length} PRs`, kind: "tag" as const }, { text: item.branch, kind: "branch" as const }] : []),
     { text: item.author },
+    item.mention && { text: `@ ${item.mention.by}`, kind: "tag", title: `${item.mention.by} mentioned you; you haven't answered since` },
     item.required && { text: "required", kind: "required" },
     approvals > 0 && { text: `✓ ${approvals}`, kind: "approved", title: `${approvals} approved` },
     objections > 0 && { text: `✗ ${objections}`, kind: "objected", title: `${objections} rejected or waiting for author` },

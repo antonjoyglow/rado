@@ -134,9 +134,13 @@ fn tools() -> Value {
     json!([
         {
             "name": "list_review_queue",
-            "description": "The pull requests waiting on the user's review, from Rado, best-ranked first, on Azure DevOps \
+            "description": "The pull requests waiting on the user's review or reply, from Rado, best-ranked first, on Azure DevOps \
                 and GitHub. PRs are grouped by source branch: one branch is one change, even across repos. Hidden PRs, the \
-                user's own PRs and PRs already drafted at their current source commit (list_drafted shows those) are left out. Each PR has a provider: \
+                user's own PRs unless mentioned, and PRs already drafted at their current source commit (list_drafted shows \
+                those) are left out. A PR with mention (by, at) is one where someone mentioned the user after the user's \
+                latest comment, whatever its state (mentioned: the user is not a reviewer): draft a reply to that comment for \
+                the user to read and post, never post it, and draft nothing else on that PR: once the user answers, a PR \
+                that still needs a review is listed again for it. Each PR has a provider: \
                 for azureDevOps, project, repo, repoId and prId are what the Azure DevOps MCP tools take; for gitHub, project \
                 is the owner, repo the repository name and number the PR number. sourceCommit is the head commit to review. \
                 agentAuthored (GitHub only; always false on Azure DevOps) is true for a PR opened by a bot account or \
@@ -154,8 +158,8 @@ fn tools() -> Value {
         },
         {
             "name": "mark_drafted",
-            "description": "Records that a draft review now exists for this PR at this source commit, so later runs skip it \
-                until someone pushes again. Call it once per PR, after the draft is published, with the prId (not the GitHub \
+            "description": "Records that a draft review (or reply) now exists for this PR at this source commit, so later runs \
+                skip it until someone pushes again, or mentions the user again on a PR listed with a mention. Call it once per PR, after the draft is published, with the prId (not the GitHub \
                 PR number) and sourceCommit from list_review_queue. While missingSources is set, a PR that has since dropped \
                 out of the queue is still accepted, unless the id is a queued PR's GitHub number at that commit. A queued PR at another \
                 commit is refused: list again. Pass the workspaceId list_review_queue returned as workspace, so a switch \
@@ -453,11 +457,13 @@ fn mark_drafted(ws: &Workspace, args: &Value) -> Result<Value, String> {
     // source is missing, a PR listed before it dropped out is accepted, since a draft hides a PR only at this id and
     // commit; a GitHub PR number passed as the id is still refused.
     let prs = || queue.branches.iter().flat_map(|b| &b.prs);
+    let mut mark = commit.to_string();
     if let Some(queued) = prs().find(|p| p.pr_id == pr_id) {
         if queued.source_commit.as_deref() != Some(commit) {
             let current = queued.source_commit.as_deref().unwrap_or("no known commit");
             return Err(format!("PR {pr_id} is queued at {current}, not {commit}; list it again and review that commit"));
         }
+        mark = queue::draft_mark(commit, queued.mention.as_ref().map(|m| m.at));
     } else if queue.missing_sources.is_empty() {
         return Err(format!("PR {pr_id} is not in Rado's review queue; list it again"));
     } else if prs().any(|p| p.number == pr_id && p.source_commit.as_deref() == Some(commit)) {
@@ -467,13 +473,13 @@ fn mark_drafted(ws: &Workspace, args: &Value) -> Result<Value, String> {
     let (path, links_path) = (dir.join(DRAFTS_FILE), dir.join(DRAFT_LINKS_FILE));
     let mut drafts = read_drafts(&path)?;
     let read = read_links(&links_path, url.is_some())?;
-    queue::record_draft(&mut drafts, pr_id, commit);
+    queue::record_draft(&mut drafts, pr_id, &mark);
     // Links first: Rado reads both files without the lock, and a link whose commit isn't marked yet shows nothing,
     // while a new mark read with the old link could open the wrong draft.
     if let Some(before) = read {
         let mut links = before.clone();
         match &url {
-            Some(url) => links.insert(pr_id, DraftLink { commit: commit.into(), url: url.clone() }),
+            Some(url) => links.insert(pr_id, DraftLink { commit: mark.clone(), url: url.clone() }),
             None => links.shift_remove(&pr_id),
         };
         queue::prune_links(&mut links, &drafts);
@@ -497,7 +503,7 @@ fn unmark_drafted(ws: &Workspace, args: &Value) -> Result<Value, String> {
     }
     let _lock = lock_drafts(&ws.dir, DRAFTS_LOCK_WAIT)?;
     let mut drafts = read_drafts(&path)?;
-    if drafts.get(&pr_id).map(String::as_str) != Some(commit) {
+    if !drafts.get(&pr_id).is_some_and(|mark| queue::marks_commit(mark, commit)) {
         return Err(unmarked());
     }
     // The link stays until the next mark prunes it; without its mark Rado never shows it.
@@ -536,7 +542,7 @@ fn lock_drafts(dir: &Path, wait: Duration) -> Result<File, String> {
 mod tests {
     use super::*;
     use queue::tests::{pr, queue as make_queue};
-    use queue::{Branch, write_json_atomic};
+    use queue::{Branch, QueuedPr, write_json_atomic};
 
     struct TempDir(PathBuf);
 
@@ -912,6 +918,28 @@ mod tests {
 
         let ids: Vec<i64> = body["branches"][0]["prs"].as_array().unwrap().iter().map(|p| p["prId"].as_i64().unwrap()).collect();
         assert_eq!(ids, [2]);
+    }
+
+    #[test]
+    fn markDrafted_mentionedPr_comesBackForALaterMentionAtTheSameCommit_andUnmarksByCommit() {
+        let dir = with_queue("mention");
+        let queue_at = |minutes: i64| {
+            let mention = queue::QueuedMention { by: "ann".into(), at: at(minutes) };
+            let q = make_queue(vec![Branch { branch: "ABC-1".into(), prs: vec![QueuedPr { mention: Some(mention), ..pr(1, "c1") }] }]);
+            write_json_atomic(&queue::workspace_dir(&dir.0, "w1").join(QUEUE_FILE), &q).unwrap();
+        };
+        let listed = || text(&call_tool(&dir.0, at(1), "list_review_queue", json!({})))["branches"].as_array().unwrap().len();
+        queue_at(-10);
+        assert_eq!(call_tool(&dir.0, at(1), "mark_drafted", json!({ "prId": 1, "commit": "c1", "draftUrl": "https://example.com/d" })).get("isError"), None);
+        assert_eq!(listed(), 0);
+        assert_eq!(text(&call_tool(&dir.0, at(1), "list_drafted", json!({})))["branches"][0]["prs"][0]["prId"], json!(1));
+
+        queue_at(-5);
+        assert_eq!(listed(), 1, "a later mention, no push");
+
+        queue_at(-10);
+        assert_eq!(call_tool(&dir.0, at(1), "unmark_drafted", json!({ "prId": 1, "commit": "c1" })).get("isError"), None);
+        assert_eq!(listed(), 1);
     }
 
     #[test]

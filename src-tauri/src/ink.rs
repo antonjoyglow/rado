@@ -63,6 +63,7 @@ enum Tab {
     WaitingOnAuthor,
     Approved,
     Stale,
+    Mentioned,
     Hidden,
 }
 
@@ -83,6 +84,7 @@ fn tab(row: &ReviewRow) -> Tab {
         ReviewState::WaitingOnAuthor => Tab::WaitingOnAuthor,
         ReviewState::Approved => Tab::Approved,
         ReviewState::Stale => Tab::Stale,
+        ReviewState::Mentioned => Tab::Mentioned,
     }
 }
 
@@ -648,6 +650,7 @@ mod tests {
             approvals: 0,
             objections: 0,
             comments: None,
+            mention: None,
             actionable: state.is_actionable(),
         }
     }

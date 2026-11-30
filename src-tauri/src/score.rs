@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Where a PR stands for me. `mine`: a PR I opened, shown for its review progress and never counted as waiting on me.
 /// `stale`: a review with no activity for `STALE_AFTER_DAYS`, out of the count until something happens on it.
+/// `mentioned`: listed only because someone mentioned me and I haven't replied since (GitHub; see `Mention`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub enum ReviewState {
@@ -15,6 +16,7 @@ pub enum ReviewState {
     Approved,
     Mine,
     Stale,
+    Mentioned,
 }
 
 const STALE_AFTER_DAYS: i64 = 21;
@@ -75,11 +77,18 @@ pub struct ReviewItem {
     /// Individual reviewers who rejected or are waiting for the author.
     pub objections: u32,
     pub comments: Option<CommentStats>,
+    /// Someone else's latest mention of me, when I haven't commented, reviewed or voted since; the Mentions tab lists these rows.
+    pub mention: Option<Mention>,
     /// Waiting on me: a review to do, or my own PR with rejections or unresolved threads. Never true for a hidden row.
     pub actionable: bool,
 }
 
 impl ReviewItem {
+    /// Waiting on a review or on my own PR's work, not only on a reply to a mention.
+    pub fn waits_on_work(&self) -> bool {
+        self.actionable && (self.state.is_actionable() || self.needs_my_work())
+    }
+
     fn needs_my_work(&self) -> bool {
         self.state == ReviewState::Mine && (self.objections > 0 || self.comments.is_some_and(|c| c.open_threads > 0))
     }
@@ -91,8 +100,8 @@ pub fn activity_after(at: DateTime<Utc>, created: DateTime<Utc>) -> Option<DateT
     (at > created + chrono::Duration::minutes(5)).then_some(at)
 }
 
-/// Adds comment counts and last activity, moves quiet reviews to `Stale`, then promotes my own PRs that
-/// need work: they count toward {n} and score above my other PRs. A PR whose threads weren't loaded this poll
+/// Adds comment counts, last activity and pending mentions, moves quiet reviews to `Stale`, then promotes my own PRs
+/// that need work and PRs with a pending mention: they count toward {n} and score above the rest of their tab. A PR whose threads weren't loaded this poll
 /// (skipped, or failed) keeps the comments and last activity of its item in `previous`; with neither, it isn't judged quiet.
 pub fn attach_threads(items: &mut [ReviewItem], threads: &HashMap<i64, PrThreads>, previous: &HashMap<i64, &ReviewItem>, now: DateTime<Utc>) {
     for item in items.iter_mut() {
@@ -100,13 +109,16 @@ pub fn attach_threads(items: &mut [ReviewItem], threads: &HashMap<i64, PrThreads
             Some(loaded) => {
                 item.comments = Some(loaded.comments);
                 item.updated_at = loaded.last_activity.and_then(|at| activity_after(at, item.created_at));
+                item.mention = loaded.mention.clone();
             }
             None => {
                 let before = previous.get(&item.id);
                 item.comments = before.and_then(|b| b.comments);
                 item.updated_at = before.and_then(|b| b.updated_at);
+                item.mention = before.and_then(|b| b.mention.clone());
             }
         }
+        item.mention = item.mention.take().filter(|m| is_pending(m, now));
         // Comments are known exactly when threads loaded, this poll or an earlier one.
         let quiet = item.comments.is_some() && now - item.updated_at.unwrap_or(item.created_at) >= chrono::Duration::days(STALE_AFTER_DAYS);
         if item.state.is_actionable() && quiet {
@@ -114,10 +126,10 @@ pub fn attach_threads(items: &mut [ReviewItem], threads: &HashMap<i64, PrThreads
             item.actionable = false;
             item.tier = Tier::Low;
         }
-        if item.needs_my_work() {
+        if item.needs_my_work() || (item.mention.is_some() && item.state != ReviewState::Stale) {
             item.actionable = true;
             item.score += 40;
-            item.tier = Tier::Normal;
+            item.tier = tier(item.state, item.score).max(Tier::Normal);
         }
     }
 }
@@ -130,10 +142,53 @@ pub struct CommentStats {
 }
 
 /// What one threads call tells us about a PR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrThreads {
     pub comments: CommentStats,
     pub last_activity: Option<DateTime<Utc>>,
+    pub mention: Option<Mention>,
+}
+
+/// Someone else's latest comment that mentions me, written after my latest comment on the PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Mention {
+    /// Their login on GitHub, their display name on Azure DevOps.
+    pub by: String,
+    pub at: DateTime<Utc>,
+}
+
+/// An unanswered mention older than `STALE_AFTER_DAYS` is let go, like a quiet review: GitHub keeps finding a PR
+/// that ever mentioned me.
+pub fn is_pending(mention: &Mention, now: DateTime<Utc>) -> bool {
+    now - mention.at < chrono::Duration::days(STALE_AFTER_DAYS)
+}
+
+/// The latest mention by someone else that came after my latest reply, from a PR's comments given as
+/// `(mine, mentions_me, author, at)`.
+pub fn pending_mention<'a>(comments: impl IntoIterator<Item = (bool, bool, &'a str, DateTime<Utc>)>) -> Option<Mention> {
+    let mut replied: Option<DateTime<Utc>> = None;
+    let mut latest: Option<(&str, DateTime<Utc>)> = None;
+    for (mine, mentions_me, author, at) in comments {
+        if mine {
+            replied = replied.max(Some(at));
+        } else if mentions_me && latest.is_none_or(|(_, l)| at > l) {
+            latest = Some((author, at));
+        }
+    }
+    let (by, at) = latest.filter(|(_, at)| replied.is_none_or(|r| *at > r))?;
+    Some(Mention { by: by.to_string(), at })
+}
+
+/// Whether `text` mentions `@name`: not inside a word or an email address, and not a longer name that starts the same.
+/// `name_char` says which characters a name can hold after `@`.
+pub fn mentions(text: &str, name: &str, name_char: impl Fn(char) -> bool) -> bool {
+    let (text, name) = (text.to_lowercase(), format!("@{}", name.to_lowercase()));
+    text.match_indices(&name).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + name.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(&name_char)
+    })
 }
 
 /// The source commit seen when I last cast a non-zero vote, keyed by PR id.
@@ -195,6 +250,7 @@ pub fn review_item(pr: PrFacts, state: ReviewState, required: bool, via_group: b
         approvals: pr.approvals,
         objections: pr.objections,
         comments: None,
+        mention: None,
         actionable: state.is_actionable(),
     }
 }
@@ -204,7 +260,7 @@ fn score(state: ReviewState, required: bool, via_group: bool, draft: bool, relea
         ReviewState::NeedsReview => 50,
         ReviewState::ReReview => 45,
         ReviewState::WaitingOnAuthor => 10,
-        ReviewState::Approved | ReviewState::Mine | ReviewState::Stale => 0,
+        ReviewState::Approved | ReviewState::Mine | ReviewState::Stale | ReviewState::Mentioned => 0,
     };
     // One point per 4 hours waiting, capped at five days.
     let age = (age_hours / 4).min(30) as i32;
@@ -237,7 +293,7 @@ mod tests {
     }
 
     fn threads(total: u32, open_threads: u32, last_activity: Option<DateTime<Utc>>) -> PrThreads {
-        PrThreads { comments: CommentStats { total, open_threads }, last_activity }
+        PrThreads { comments: CommentStats { total, open_threads }, last_activity, mention: None }
     }
 
     #[test]
@@ -348,5 +404,65 @@ mod tests {
         let mut items = vec![rank_one(p, &mut VoteMemory::new()).unwrap()];
         attach_threads(&mut items, &HashMap::from([(1, threads(0, 0, None))]), &HashMap::new(), now());
         assert_eq!(items[0].state, ReviewState::Mine);
+    }
+
+    fn mention(by: &str, hours_ago: i64) -> Mention {
+        Mention { by: by.into(), at: now() - Duration::hours(hours_ago) }
+    }
+
+    fn approved() -> ReviewItem {
+        rank_one(pr(1, vec![reviewer(ME, 10, false, false)]), &mut VoteMemory::new()).unwrap()
+    }
+
+    #[test]
+    fn pendingMention_latestMentionAfterMyLastReply_isPending() {
+        let at = |h| now() - Duration::hours(h);
+        let comments = [(false, true, "ann", at(9)), (true, false, "me", at(5)), (false, false, "bob", at(3)), (false, true, "cy", at(2))];
+        assert_eq!(pending_mention(comments), Some(mention("cy", 2)));
+    }
+
+    #[test]
+    fn pendingMention_myReplyAfterTheMention_clearsIt() {
+        let at = |h| now() - Duration::hours(h);
+        assert_eq!(pending_mention([(false, true, "ann", at(5)), (true, false, "me", at(1))]), None);
+        assert_eq!(pending_mention([(false, false, "ann", at(5))]), None, "a comment that doesn't mention me");
+        assert_eq!(pending_mention([(true, true, "me", at(5))]), None, "mentioning myself");
+    }
+
+    #[test]
+    fn mentions_wholeNameOnly_notEmailsOrLongerNames() {
+        let login = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        assert!(mentions("Thanks @Me, can you look?", "me", login));
+        assert!(mentions("(@me)", "me", login));
+        assert!(mentions("cc @me", "me", login));
+        assert!(!mentions("@meow please", "me", login));
+        assert!(!mentions("@me-too please", "me", login));
+        assert!(!mentions("write to x@me.com", "me", login));
+        assert!(!mentions("no mention", "me", login));
+    }
+
+    #[test]
+    fn attachThreads_pendingMention_makesAnApprovedPrActionableAndNormal() {
+        let mut items = vec![approved()];
+        let loaded = PrThreads { mention: Some(mention("ann", 2)), ..threads(1, 0, Some(now() - Duration::hours(2))) };
+        attach_threads(&mut items, &HashMap::from([(1, loaded)]), &HashMap::new(), now());
+        assert_eq!((items[0].state, items[0].actionable, items[0].tier), (ReviewState::Approved, true, Tier::Normal));
+        assert_eq!(items[0].mention, Some(mention("ann", 2)));
+    }
+
+    #[test]
+    fn attachThreads_mentionOlderThan21Days_isLetGo() {
+        let mut items = vec![approved()];
+        let loaded = PrThreads { mention: Some(mention("ann", 24 * 21)), ..threads(1, 0, None) };
+        attach_threads(&mut items, &HashMap::from([(1, loaded)]), &HashMap::new(), now());
+        assert_eq!((items[0].mention.clone(), items[0].actionable), (None, false));
+    }
+
+    #[test]
+    fn attachThreads_threadsNotLoaded_keepsThePreviousMention() {
+        let mut items = vec![approved()];
+        let before = ReviewItem { mention: Some(mention("ann", 2)), ..items[0].clone() };
+        attach_threads(&mut items, &HashMap::new(), &HashMap::from([(1, &before)]), now());
+        assert_eq!((items[0].mention.clone(), items[0].actionable), (before.mention, true));
     }
 }
