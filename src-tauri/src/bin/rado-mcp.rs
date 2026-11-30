@@ -139,8 +139,8 @@ fn tools() -> Value {
                 user's own PRs unless mentioned, and PRs already drafted at their current source commit (list_drafted shows \
                 those) are left out. A PR with mention (by, at) is one where someone mentioned the user after the user's \
                 latest comment, whatever its state (mentioned: the user is not a reviewer): draft a reply to that comment for \
-                the user to read and post, and never post it; a needsReview or reReview PR still wants its review drafted \
-                too. Each PR has a provider: \
+                the user to read and post, never post it, and draft nothing else on that PR: once the user answers, a PR \
+                that still needs a review is listed again for it. Each PR has a provider: \
                 for azureDevOps, project, repo, repoId and prId are what the Azure DevOps MCP tools take; for gitHub, project \
                 is the owner, repo the repository name and number the PR number. sourceCommit is the head commit to review. \
                 agentAuthored (GitHub only; always false on Azure DevOps) is true for a PR opened by a bot account or \
