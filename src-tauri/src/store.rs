@@ -591,7 +591,8 @@ fn copy_aside(bytes: &[u8], dir: &Path, stem: &str) -> std::io::Result<PathBuf> 
     bytes.hash(&mut hasher);
     let copy = dir.join(format!("{stem}-{:016x}.json", hasher.finish()));
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&copy) {
-        Ok(mut file) => file.write_all(bytes).inspect_err(|_| {
+        // Synced, since a later start treats an existing copy as already kept.
+        Ok(mut file) => file.write_all(bytes).and_then(|()| file.sync_all()).inspect_err(|_| {
             let _ = std::fs::remove_file(&copy);
         })?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
