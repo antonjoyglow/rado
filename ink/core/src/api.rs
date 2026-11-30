@@ -1,5 +1,5 @@
-//! Rado's e-ink API v1 as the device reads it: `GET /v1/list` over plain HTTP/1.1, one request per connection.
-//! The contract is `ink/fixtures/list.json`, which Rado's tests write from its own types.
+//! Rado's e-ink API v1 as the device uses it: `GET /v1/list` and the actions, over plain HTTP/1.1, one request per
+//! connection. The list's contract is `ink/fixtures/list.json`, which Rado's tests write from its own types.
 
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
@@ -31,9 +31,15 @@ pub struct Row {
     pub tab: Tab,
     pub tier: Tier,
     pub title: String,
+    /// The ticket key the branch names. This and `holds_mine` default for a Rado older than the actions.
+    #[serde(default)]
+    pub ticket: Option<String>,
     pub age_hours: i64,
     /// Counts toward the counter: waiting on me.
     pub waiting: bool,
+    /// The row holds a PR of mine, so hiding it is "Hide" rather than "Not mine".
+    #[serde(default)]
+    pub holds_mine: bool,
     pub draft: Option<Draft>,
 }
 
@@ -57,9 +63,12 @@ pub enum Tier {
     Normal,
 }
 
-/// A review agent's draft at the PR's current commit.
+/// A review agent's draft at the PR's current commit; `linked` when Rado can open it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Draft {}
+pub struct Draft {
+    #[serde(default)]
+    pub linked: bool,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Fetched {
@@ -68,11 +77,34 @@ pub enum Fetched {
     Unauthorized,
 }
 
+/// What the device can ask Rado to do. All but `Refresh` act on one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Every PR of the row, in the browser chosen in Rado, with the tab-group tag.
+    Open,
+    Ticket,
+    Draft,
+    /// Not mine on a review, Hide on a row with a PR of mine: Rado hides the row either way.
+    Hide,
+    /// Rado polls now.
+    Refresh,
+}
+
+/// How Rado answered an action; its own error text comes back as the error.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Acted {
+    Done,
+    /// The row is no longer in Rado's list: the device reloads it.
+    Gone,
+    Unauthorized,
+}
+
+fn request(config: &Config, method: &str, path: &str) -> String {
+    format!("{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n", config.host, config.port, config.token)
+}
+
 pub fn list_request(config: &Config, etag: Option<&str>) -> String {
-    let mut request = format!(
-        "GET /v1/list HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
-        config.host, config.port, config.token
-    );
+    let mut request = request(config, "GET", "/v1/list");
     if let Some(etag) = etag {
         request.push_str(&format!("If-None-Match: {etag}\r\n"));
     }
@@ -80,11 +112,23 @@ pub fn list_request(config: &Config, etag: Option<&str>) -> String {
     request
 }
 
-/// Reads a whole response to a list request. Rado's own error text comes back as the error.
-pub fn parse_response(raw: &[u8]) -> Result<Fetched, String> {
+/// The request for `action`, on the row `key` unless it is `Refresh`.
+pub fn action_request(config: &Config, action: Action, key: Option<&str>) -> String {
+    let path = match action {
+        Action::Open => "/v1/open",
+        Action::Ticket => "/v1/ticket",
+        Action::Draft => "/v1/draft",
+        Action::Hide => "/v1/hide",
+        Action::Refresh => "/v1/refresh",
+    };
+    let body = key.map(|key| serde_json::json!({ "key": key }).to_string()).unwrap_or_default();
+    format!("{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", request(config, "POST", path), body.len())
+}
+
+/// Splits a whole response into its status, ETag and body.
+fn split(raw: &[u8]) -> Result<(u16, Option<String>, &[u8]), String> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("Rado's answer was cut off")?;
     let head = std::str::from_utf8(&raw[..split]).map_err(|_| "Rado's answer was not text")?;
-    let body = &raw[split + 4..];
     let mut lines = head.split("\r\n");
     let status: u16 = lines
         .next()
@@ -95,6 +139,21 @@ pub fn parse_response(raw: &[u8]) -> Result<Fetched, String> {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("etag").then(|| value.trim().to_string())
     });
+    Ok((status, etag, &raw[split + 4..]))
+}
+
+/// Rado's error text from an error answer.
+fn error(status: u16, body: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct Error {
+        error: String,
+    }
+    serde_json::from_slice::<Error>(body).map(|e| e.error).unwrap_or_else(|_| format!("Rado answered {status}"))
+}
+
+/// Reads a whole response to a list request. Rado's own error text comes back as the error.
+pub fn parse_response(raw: &[u8]) -> Result<Fetched, String> {
+    let (status, etag, body) = split(raw)?;
     match status {
         200 => {
             let list = serde_json::from_slice(body).map_err(|e| format!("Rado's list didn't read: {e}"))?;
@@ -102,13 +161,18 @@ pub fn parse_response(raw: &[u8]) -> Result<Fetched, String> {
         }
         304 => Ok(Fetched::NotModified),
         401 => Ok(Fetched::Unauthorized),
-        _ => {
-            #[derive(Deserialize)]
-            struct Error {
-                error: String,
-            }
-            Err(serde_json::from_slice::<Error>(body).map(|e| e.error).unwrap_or_else(|_| format!("Rado answered {status}")))
-        }
+        _ => Err(error(status, body)),
+    }
+}
+
+/// Reads a whole response to an action.
+pub fn parse_action_response(raw: &[u8]) -> Result<Acted, String> {
+    let (status, _, body) = split(raw)?;
+    match status {
+        204 => Ok(Acted::Done),
+        410 => Ok(Acted::Gone),
+        401 => Ok(Acted::Unauthorized),
+        _ => Err(error(status, body)),
     }
 }
 
@@ -128,6 +192,51 @@ mod tests {
         let list: List = serde_json::from_str(FIXTURE).unwrap();
         let tab = |key: &str| list.rows.iter().find(|r| r.key == key).unwrap().tab;
         assert_eq!((tab("pr:9"), tab("pr:1"), tab("pr:8"), tab("pr:4")), (Tab::Other, Tab::Other, Tab::Other, Tab::ReReview));
+    }
+
+    #[test]
+    fn fixture_givesWhatTheActionsNeed() {
+        let list: List = serde_json::from_str(FIXTURE).unwrap();
+        let row = |key: &str| list.rows.iter().find(|r| r.key == key).unwrap();
+        assert_eq!((row("pr:1").ticket.as_deref(), row("pr:1").holds_mine, &row("pr:1").draft), (Some("ABC-12"), false, &Some(Draft { linked: true })));
+        let shared = row("branch:GitHub:feature/shared");
+        assert_eq!((shared.holds_mine, &shared.draft), (true, &Some(Draft { linked: false })));
+    }
+
+    #[test]
+    fn aListFromARadoWithoutActions_stillReads() {
+        let row: Row = serde_json::from_str(r#"{"key":"pr:1","tab":"needsReview","tier":"normal","title":"T","ageHours":1,"waiting":true,"draft":{}}"#).unwrap();
+        assert_eq!((row.ticket, row.holds_mine, row.draft), (None, false, Some(Draft { linked: false })));
+    }
+
+    #[test]
+    fn actionRequest_postsTheRowsKeyAsJson() {
+        let config = Config { host: "192.168.1.14".into(), port: 7878, token: "t0k".into() };
+        let body = r#"{"key":"branch:GitHub:feat/\"q\""}"#;
+        assert_eq!(
+            action_request(&config, Action::Hide, Some("branch:GitHub:feat/\"q\"")),
+            format!(
+                "POST /v1/hide HTTP/1.1\r\nHost: 192.168.1.14:7878\r\nAuthorization: Bearer t0k\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        );
+        assert!(action_request(&config, Action::Refresh, None).starts_with("POST /v1/refresh HTTP/1.1\r\n"));
+        assert!(action_request(&config, Action::Refresh, None).ends_with("Content-Length: 0\r\n\r\n"));
+        let paths: Vec<String> = [Action::Open, Action::Ticket, Action::Draft]
+            .map(|a| action_request(&config, a, Some("pr:1")).split(' ').nth(1).unwrap().to_string())
+            .into();
+        assert_eq!(paths, ["/v1/open", "/v1/ticket", "/v1/draft"]);
+    }
+
+    #[test]
+    fn parseActionResponse_doneGoneRejectedOrRadosText() {
+        assert_eq!(parse_action_response(&response("HTTP/1.1 204 No Content", "")), Ok(Acted::Done));
+        let gone = response("HTTP/1.1 410 Gone", r#"{"error":"That row is gone; refresh the list"}"#);
+        assert_eq!(parse_action_response(&gone), Ok(Acted::Gone));
+        assert_eq!(parse_action_response(&response("HTTP/1.1 401 Unauthorized", r#"{"error":"unauthorized"}"#)), Ok(Acted::Unauthorized));
+        let failed = response("HTTP/1.1 409 Conflict", r#"{"error":"That row's branch names no ticket"}"#);
+        assert_eq!(parse_action_response(&failed), Err("That row's branch names no ticket".into()));
+        assert_eq!(parse_action_response(&response("HTTP/1.1 404 Not Found", "")), Err("Rado answered 404".into()), "a Rado without actions");
     }
 
     #[test]

@@ -87,6 +87,7 @@ component Chip inherits Rectangle {
 component Button inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
+    in property <length> font-size: 9px;
     callback clicked();
     min-width: 30px;
     height: 22px;
@@ -99,7 +100,7 @@ component Button inherits Rectangle {
         Text {
             text: root.text;
             color: root.enabled ? black : #aaa;
-            font-size: 9px;
+            font-size: root.font-size;
             font-weight: 700;
             vertical-alignment: center;
             horizontal-alignment: center;
@@ -113,6 +114,7 @@ component Button inherits Rectangle {
 
 component ItemLine inherits Rectangle {
     in property <Item> item;
+    callback tapped();
     height: 26px;
     // The tier stripe sits in the margin, so titles keep the page's left edge.
     Rectangle {
@@ -173,6 +175,9 @@ component ItemLine inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    TouchArea {
+        clicked => { root.tapped(); }
+    }
 }
 
 export component AppWindow inherits Window {
@@ -195,8 +200,17 @@ export component AppWindow inherits Window {
     in property <[Item]> items;
     in property <int> page;
     in property <int> pages;
+    in property <bool> sheet-open;
+    in property <string> sheet-title;
+    in property <[string]> sheet-actions;
     callback acknowledge();
     callback turn-page(bool);
+    /// A tap on the nth line of the page.
+    callback tap(int);
+    /// The nth action of the sheet.
+    callback act(int);
+    callback refresh();
+    callback close-sheet();
     callback exit();
 
     preferred-width: 363px;
@@ -211,6 +225,9 @@ export component AppWindow inherits Window {
     // The page buttons arrive as Left and Right (inkview-slint's mapping of Prev and Next).
     keys := FocusScope {
         key-pressed(event) => {
+            if (root.sheet-open) {
+                return reject;
+            }
             if (event.text == Key.LeftArrow || event.text == Key.PageUp) {
                 root.turn-page(false);
                 return accept;
@@ -242,6 +259,13 @@ export component AppWindow inherits Window {
                     font-size: Type.caption;
                     color: Ink.muted;
                     vertical-alignment: center;
+                }
+                if mode == Mode.list: VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Refresh";
+                        clicked => { root.refresh(); }
+                    }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -391,7 +415,10 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: start;
                     vertical-stretch: 1;
-                    for item in root.items: ItemLine { item: item; }
+                    for item[index] in root.items: ItemLine {
+                        item: item;
+                        tapped => { root.tap(index); }
+                    }
                 }
                 if root.pages > 1: HorizontalLayout {
                     padding-left: Type.margin;
@@ -421,6 +448,44 @@ export component AppWindow inherits Window {
                             clicked => { root.turn-page(true); }
                         }
                     }
+                }
+            }
+        }
+
+        // The action sheet covers the whole page, so a tap meant for it can't land on a line underneath.
+        if mode == Mode.list && root.sheet-open: Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: white;
+            TouchArea {
+                clicked => { root.close-sheet(); }
+            }
+            VerticalLayout {
+                padding-left: Type.margin;
+                padding-right: Type.margin;
+                padding-top: 40px;
+                spacing: 12px;
+                alignment: start;
+                Text {
+                    text: root.sheet-title;
+                    font-size: Type.mood;
+                    font-weight: 800;
+                    wrap: word-wrap;
+                }
+                // Targets for one finger.
+                for label[index] in root.sheet-actions: Button {
+                    text: label;
+                    height: 40px;
+                    font-size: 12px;
+                    clicked => { root.act(index); }
+                }
+                Button {
+                    text: "Cancel";
+                    height: 40px;
+                    font-size: 12px;
+                    clicked => { root.close-sheet(); }
                 }
             }
         }
