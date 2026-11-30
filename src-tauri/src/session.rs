@@ -91,6 +91,8 @@ impl Backoff {
 }
 
 /// A failed save for the status line; `error` names the file.
+const DEVICE_REFRESH_GAP: chrono::Duration = chrono::Duration::seconds(30);
+
 fn not_saved(error: &str) -> String {
     format!("Couldn't save {error}")
 }
@@ -232,6 +234,8 @@ pub struct Session {
     generation: u64,
     /// Set when the poller must run now rather than at its next interval; drained by `take_wake`.
     wake: bool,
+    /// When the last poll that got a ticket started.
+    poll_started: Option<DateTime<Utc>>,
 }
 
 /// A token that couldn't be read counts as saved: its source then fails with the read error instead of turning off,
@@ -255,7 +259,8 @@ impl Session {
             })
             .collect();
         let ws = WorkspaceState::load(&store, &loaded.settings.active_workspace);
-        let session = Self { store, settings: loaded.settings, ws, parked: HashMap::new(), saved, polling: false, generation: 0, wake: false };
+        let session =
+            Self { store, settings: loaded.settings, ws, parked: HashMap::new(), saved, polling: false, generation: 0, wake: false, poll_started: None };
         (session, loaded.warning)
     }
 
@@ -265,6 +270,10 @@ impl Session {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.store.data_dir()
     }
 
     /// True once after any change that needs a poll now.
@@ -375,6 +384,7 @@ impl Session {
             return None;
         }
         self.polling = true;
+        self.poll_started = Some(now);
         let settled = self
             .ws
             .items
@@ -401,6 +411,15 @@ impl Session {
             backoff.until = backoff.until.min(backoff.named.map_or(now, |at| at.max(now)));
         }
         self.wake = true;
+    }
+
+    /// `refresh` for the PocketBook, except within `DEVICE_REFRESH_GAP` of a poll's start: anyone who reads the
+    /// device's token off the Wi-Fi could otherwise make Rado poll back to back.
+    pub fn refresh_from_device(&mut self, now: DateTime<Utc>) {
+        let just_polled = self.poll_started.is_some_and(|at| at <= now && now - at < DEVICE_REFRESH_GAP);
+        if !just_polled {
+            self.refresh(now);
+        }
     }
 
     /// The earliest next try of a failing source of the active workspace, so the poller can wake for it.
@@ -968,6 +987,7 @@ pub(crate) mod tests {
             polling: false,
             generation: 0,
             wake: false,
+            poll_started: None,
         };
         Fixture { s, secrets, dir }
     }
@@ -1358,6 +1378,28 @@ pub(crate) mod tests {
         file_github(&mut s, Poll::Failed(SourceError::http("HTTP 503 Service Unavailable".into(), Some(t0() + seconds(5))).named("GitHub")), t0());
         s.refresh(t0() + minutes(1));
         assert!(s.begin_poll(t0() + minutes(1)).expect("a ticket").held.is_empty(), "past the named time, Refresh tries at once");
+    }
+
+    #[test]
+    fn refreshFromDevice_within30sOfAPollsStart_neitherWakesNorEndsABackoff() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("device-refresh");
+        let seconds = chrono::Duration::seconds;
+        file_github(&mut s, Poll::Failed("GitHub: network: offline".into()), t0());
+        file_github(&mut s, Poll::Failed("GitHub: network: offline".into()), t0());
+        let until = s.ws.backoff[&Provider::GitHub].until;
+        s.refresh_from_device(t0());
+        assert!(s.take_wake(), "no poll started yet");
+        s.ws.backoff.get_mut(&Provider::GitHub).unwrap().until = until;
+
+        s.begin_poll(t0() + minutes(1)).expect("a ticket");
+        s.refresh_from_device(t0() + minutes(1) + seconds(29));
+        assert_eq!((s.take_wake(), s.ws.backoff[&Provider::GitHub].until), (false, until));
+
+        s.refresh_from_device(t0() + minutes(1) + seconds(30));
+        assert_eq!((s.take_wake(), s.ws.backoff[&Provider::GitHub].until), (true, t0() + minutes(1) + seconds(30)));
+
+        s.refresh_from_device(t0());
+        assert!(s.take_wake(), "a clock that moved back doesn't lock the device out");
     }
 
     #[test]

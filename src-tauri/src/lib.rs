@@ -437,19 +437,43 @@ impl ink::Rado for AppHandle {
         session(self, f)
     }
 
-    /// On the main thread, where the commands open links too. The error is fixed text: the opener's quotes the link.
-    /// The wait is half the connection's time, so a busy main thread still gets the device an answer.
+    /// On the main thread, where the commands open links too. The wait is half the connection's time, so a busy main
+    /// thread still gets the device an answer.
     fn open(&self, urls: Vec<String>) -> Result<(), String> {
-        let (sent, opened) = std::sync::mpsc::channel();
         let app = self.clone();
-        self.run_on_main_thread(move || {
-            let _ = sent.send(open_links(&app, urls));
-        })
-        .map_err(|e| e.to_string())?;
-        match opened.recv_timeout(ink::CONNECTION_TIMEOUT / 2) {
-            Ok(Ok(())) => Ok(()),
-            _ => Err("Couldn't open the link on the laptop".into()),
+        open_within(ink::CONNECTION_TIMEOUT / 2, |job| self.run_on_main_thread(job).map_err(|e| e.to_string()), move || open_links(&app, urls))
+    }
+}
+
+/// Hands `open` to `run` and waits up to `wait` for it to start. One that hasn't started by then never runs, so
+/// "Couldn't open" stays true and trying again can't open the links twice; one that has started gets a little longer
+/// to finish, within the connection's time, and is taken as opening if it needs more. The error is fixed text: the
+/// opener's quotes the link.
+fn open_within(
+    wait: Duration,
+    run: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), String>,
+    open: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let claimed = std::sync::Arc::new(AtomicBool::new(false));
+    let (sent, opened) = std::sync::mpsc::channel();
+    let job_claimed = claimed.clone();
+    run(Box::new(move || {
+        if !job_claimed.swap(true, Ordering::SeqCst) {
+            let _ = sent.send(open());
         }
+    }))?;
+    let outcome = match opened.recv_timeout(wait) {
+        Err(RecvTimeoutError::Timeout) if claimed.swap(true, Ordering::SeqCst) => match opened.recv_timeout(wait * 4 / 5) {
+            Err(RecvTimeoutError::Timeout) => Ok(Ok(())),
+            other => other,
+        },
+        other => other,
+    };
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        _ => Err("Couldn't open the link on the laptop".into()),
     }
 }
 
@@ -749,6 +773,74 @@ mod tests {
     const AREA: Rect = Rect { x: 0, y: 0, w: 1920, h: 1040 };
     fn counter_at(x: i32, y: i32) -> Rect {
         Rect { x, y, w: 112, h: 36 }
+    }
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    /// Opens through `open_within` with a 50 ms wait, handing the job to `run`; returns the answer and how many times
+    /// the links opened by the time `run`'s thread is done.
+    fn open_via(run: impl FnOnce(Job) -> Option<std::thread::JoinHandle<()>>) -> (Result<(), String>, usize) {
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = opens.clone();
+        let mut thread = None;
+        let answer = open_within(
+            Duration::from_millis(50),
+            |job| {
+                thread = run(job);
+                Ok(())
+            },
+            move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        if let Some(t) = thread {
+            t.join().unwrap();
+        }
+        (answer, opens.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn openWithin_jobRunsInTime_opens() {
+        assert_eq!(open_via(|job| Some(std::thread::spawn(job))), (Ok(()), 1));
+    }
+
+    #[test]
+    fn openWithin_jobStartsAfterTheWait_answersCouldntOpen_andNeverOpens() {
+        let late = |job: Job| {
+            Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                job();
+            }))
+        };
+        assert_eq!(open_via(late), (Err("Couldn't open the link on the laptop".into()), 0));
+    }
+
+    #[test]
+    fn openWithin_jobStartedButSlow_isNotReportedAsFailed() {
+        let (started, wait) = std::sync::mpsc::channel();
+        let answer = open_within(
+            Duration::from_millis(50),
+            |job| {
+                std::thread::spawn(job);
+                Ok(())
+            },
+            move || {
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(())
+            },
+        );
+        wait.recv().unwrap();
+        assert_eq!(answer, Ok(()));
+    }
+
+    #[test]
+    fn openWithin_jobDropped_answersCouldntOpen() {
+        assert_eq!(open_via(|job| {
+            drop(job);
+            None
+        }), (Err("Couldn't open the link on the laptop".into()), 0));
     }
 
     #[test]

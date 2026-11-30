@@ -120,9 +120,24 @@ pub fn list(session: &Session) -> List {
         workspace: session.settings().active().map(|w| w.name.clone()).unwrap_or_default(),
         counts: status.counts,
         last_refreshed: status.last_refreshed,
-        error: status.error.as_deref().map(without_links),
+        error: status.error.as_deref().map(|e| without_links(&without_paths(e, &session.data_dir().display().to_string()))),
         rows: rows.into_iter().map(Row::from).collect(),
     }
+}
+
+/// A file error names its path in Rado's data folder, under the user's profile: the device gets the file name only.
+/// The folders below the data folder have no spaces, so a path ends at a space or the `:` before the error.
+fn without_paths(text: &str, data_dir: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(data_dir).filter(|_| !data_dir.is_empty()) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + data_dir.len()..];
+        let end = tail.find([' ', ':']).unwrap_or(tail.len());
+        out.push_str(tail[..end].rsplit(['\\', '/']).next().unwrap_or_default());
+        rest = &tail[end..];
+    }
+    out + rest
 }
 
 /// A source error can quote the URL a request went to.
@@ -196,7 +211,7 @@ pub fn handle(rado: &impl Rado, token: Option<&str>, request: &Request) -> Respo
             Response { status: 200, etag: Some(etag), body: Some(body) }
         }
         ("POST", "/v1/refresh") => {
-            rado.change(|s| s.refresh(Utc::now()));
+            rado.change(|s| s.refresh_from_device(Utc::now()));
             Response::empty(204)
         }
         ("POST", "/v1/open") => on_row(rado, request, |_, row| Ok(group::open_urls(&row))),
@@ -752,6 +767,24 @@ mod tests {
     }
 
     #[test]
+    fn list_aSaveError_namesTheFileButNotTheLaptopsFolders() {
+        let rado = fake("paths of a user");
+        let votes = rado._dir.0.join("workspaces").join("a").join("votes.json");
+        // A folder where the file goes makes the write fail as a real save does, naming the file's path.
+        std::fs::create_dir_all(&votes).unwrap();
+        let failed = crate::queue::write_json_atomic(&votes, &1).unwrap_err();
+        let dir = rado._dir.0.display().to_string();
+        rado.session.lock().unwrap().report(format!("Couldn't save {failed} · Couldn't save {dir}: denied"));
+        assert!(rado.read(|s| s.status().error.unwrap().contains(&dir)), "the list window keeps the path");
+
+        let error = get_list(&rado)["error"].as_str().unwrap().to_string();
+        assert!(error.starts_with("Couldn't save votes.json: ") && error.ends_with(" · Couldn't save : denied"), "{error}");
+        for leak in [dir.as_str(), "\\", "/", "workspaces"] {
+            assert!(!error.contains(leak), "{leak} in {error}");
+        }
+    }
+
+    #[test]
     fn list_sameETag_isNotModified_untilTheListChanges() {
         let rado = fake("etag");
         let first = send(&rado, &request("GET", "/v1/list"));
@@ -841,6 +874,14 @@ mod tests {
         let rado = fake("refresh");
         assert_eq!(send(&rado, &request("POST", "/v1/refresh")), Response { status: 204, etag: None, body: None });
         assert!(rado.change(|s| s.take_wake()));
+    }
+
+    #[test]
+    fn refresh_rightAfterAPollStarted_answersButPollsNoMore() {
+        let rado = fake("refresh-again");
+        assert!(rado.change(|s| s.begin_poll(Utc::now())).is_some());
+        assert_eq!(send(&rado, &request("POST", "/v1/refresh")), Response { status: 204, etag: None, body: None });
+        assert!(!rado.change(|s| s.take_wake()));
     }
 
     #[test]
