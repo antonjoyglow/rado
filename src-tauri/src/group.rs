@@ -138,12 +138,23 @@ fn letter_or_digit_at(branch: &str, at: usize) -> bool {
     branch[at..].chars().next().is_some_and(char::is_alphanumeric)
 }
 
+/// Source branches that unrelated PRs share: long-lived branches (`dev`→`qa` syncs in two repos are two changes) and
+/// GitHub's web-editor default, `patch-1`, `patch-2`, ….
+pub fn shared_name(branch: &str) -> bool {
+    const LONG_LIVED: [&str; 15] = [
+        "main", "master", "trunk", "dev", "develop", "development", "qa", "test", "testing", "uat", "stage", "staging", "prod", "production", "release",
+    ];
+    LONG_LIVED.iter().any(|name| name.eq_ignore_ascii_case(branch))
+        || branch.strip_prefix("patch-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Groups my ranked PRs by source branch, adds the related PRs on those branches, and orders rows by score.
 /// Rows carry ticket keys only when the workspace has a tracker.
 pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, String>, tracker: &Tracker) -> Vec<ReviewRow> {
     let mut groups: Vec<(Provider, &str, Vec<&ReviewItem>)> = Vec::new();
     for item in items {
-        match groups.iter_mut().find(|(provider, branch, _)| *provider == item.provider && *branch == item.branch) {
+        let joinable = !shared_name(&item.branch);
+        match groups.iter_mut().find(|(provider, branch, _)| joinable && *provider == item.provider && *branch == item.branch) {
             Some((_, _, members)) => members.push(item),
             None => groups.push((item.provider, &item.branch, vec![item])),
         }
@@ -428,6 +439,32 @@ mod tests {
         assert_eq!((rows[0].summary.age_hours, rows[0].newest_age_hours), (2, 1), "oldest and newest PR ages");
         assert_eq!(rows[0].members.iter().map(|m| m.id).collect::<Vec<_>>(), [2, 1]);
         assert_eq!(rows[1].key, "pr:3");
+    }
+
+    #[test]
+    fn group_sharedBranchNameAcrossRepos_isOneRowPerPr() {
+        let items = [
+            item(1, "Api", "main", 60),
+            item(2, "Core", "main", 55),
+            item(3, "Api", "dev", 50),
+            item(4, "Core", "Develop", 45),
+            item(5, "Web", "Develop", 40),
+            item(6, "Api", "patch-1", 35),
+            item(7, "Core", "patch-1", 30),
+            item(8, "Api", "patch-12", 25),
+            item(9, "Core", "patch-12", 20),
+        ];
+        let rows = group(&items, &[], &urls(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), &Tracker::None);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["pr:1", "pr:2", "pr:3", "pr:4", "pr:5", "pr:6", "pr:7", "pr:8", "pr:9"]);
+        assert_eq!(open_urls(&rows[0]), ["https://x/1#rado=main"], "a lone PR's tab joins no tab group");
+    }
+
+    #[test]
+    fn group_branchMerelyContainingASharedName_stillGroupsAcrossRepos() {
+        for branch in ["feature/main-menu", "dev-tools", "patch-1-fix", "patch-", "users/me/dev"] {
+            let rows = group(&[item(1, "Api", branch, 60), item(2, "Core", branch, 50)], &[], &urls(&[1, 2]), &Tracker::None);
+            assert_eq!(rows.len(), 1, "{branch}");
+        }
     }
 
     #[test]

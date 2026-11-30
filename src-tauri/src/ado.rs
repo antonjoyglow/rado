@@ -270,7 +270,7 @@ pub fn digest(fetched: Fetched, memory: &mut VoteMemory, now: DateTime<Utc>) -> 
     let me = Me { id: &fetched.my_id, teams: &fetched.teams };
     let items = classify_all(&fetched.prs, &me, memory, now);
     let mine: HashSet<i64> = items.iter().map(|i| i.id).collect();
-    let branches: HashSet<&str> = items.iter().map(|i| i.branch.as_str()).collect();
+    let branches: HashSet<&str> = items.iter().map(|i| i.branch.as_str()).filter(|b| !crate::group::shared_name(b)).collect();
     let related = fetched
         .prs
         .iter()
@@ -743,5 +743,24 @@ pub(crate) mod tests {
         assert_eq!((queued.project.as_str(), queued.repo_id.as_str(), queued.agent), ("Api", "repo-id", false));
         assert_eq!((queued.source_commit.as_deref(), queued.last_voted.as_deref()), (Some("sha1"), Some("sha0")));
         assert_eq!((poll.warning, poll.queue_partial), (None, false));
+    }
+
+    #[test]
+    fn digest_othersOnASharedBranchName_areNotRelated() {
+        let on_dev = |id, reviewers| {
+            let mut pr = pr(id, reviewers);
+            pr.source_ref_name = "refs/heads/dev".into();
+            pr
+        };
+        let fetched = Fetched {
+            prs: vec![on_dev(1, vec![reviewer(ME, 0, false, false)]), on_dev(2, vec![])],
+            my_id: ME.into(),
+            teams: teams(),
+            threads: HashMap::new(),
+            urls: HashMap::new(),
+        };
+        let poll = digest(fetched, &mut VoteMemory::new(), now());
+        assert_eq!(poll.items.iter().map(|i| i.id).collect::<Vec<_>>(), [1]);
+        assert!(poll.related.is_empty());
     }
 }
