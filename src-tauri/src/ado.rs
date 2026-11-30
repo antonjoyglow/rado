@@ -317,7 +317,7 @@ pub fn digest(fetched: Fetched, memory: &mut VoteMemory, now: DateTime<Utc>) -> 
             (pr.pull_request_id, reference)
         })
         .collect();
-    SourcePoll { items, urls: fetched.urls, threads: fetched.threads, related, queue_refs, warning: None, queue_partial: false }
+    SourcePoll { items, urls: fetched.urls, threads: fetched.threads, related, queue_refs, warning: None, queue_partial: false, open: HashSet::new(), capped: false }
 }
 
 /// Who I am on Azure DevOps: my id, and the teams whose reviews count as mine.

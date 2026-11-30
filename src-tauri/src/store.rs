@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -526,14 +527,15 @@ impl Store {
         Ok(QueueWrite { path: dir.join(queue::QUEUE_FILE), queue })
     }
 
-    /// The PRs `rado-mcp` marked drafted at the commit `commits` gives them, with the draft's link. Read only: a
-    /// missing or damaged file means no marker, and the server reports the damage to the agent.
-    pub fn agent_drafts(&self, id: &str, commits: &HashMap<i64, String>) -> HashMap<i64, Option<String>> {
+    /// The PRs `rado-mcp` marked drafted at the head `heads` gives them (`queue::agent_drafts`), with the draft's link.
+    /// Read only: a missing or damaged file means no marker, and the server reports the damage to the agent.
+    pub fn agent_drafts(&self, id: &str, heads: &HashMap<i64, (String, Option<DateTime<Utc>>)>) -> HashMap<i64, Option<String>> {
         let dir = self.workspace_dir(id);
         // Marks before links: rado-mcp writes links first, so a new mark is never read with an old link.
-        let drafts = queue::read_json(&dir.join(queue::DRAFTS_FILE)).unwrap_or_default();
+        let reviews = queue::read_json(&dir.join(queue::DRAFTS_FILE)).unwrap_or_default();
         let links = queue::read_json(&dir.join(queue::DRAFT_LINKS_FILE)).unwrap_or_default();
-        queue::agent_drafts(commits, &drafts, &links)
+        let replies = queue::read_json(&dir.join(queue::REPLY_DRAFTS_FILE)).unwrap_or_default();
+        queue::agent_drafts(heads, &queue::Marks { reviews, replies }, &links)
     }
 
     /// The PAT, `None` when none is saved, or the error when Credential Manager couldn't be read.
