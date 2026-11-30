@@ -6,7 +6,7 @@
 
 **Source poll**: one source's fresh answer in the shape every source shares (`src-tauri/src/source.rs`): my PRs, their links and threads, related PRs on my branches, what the MCP queue needs, and whether anything may be missing. Each source's adapter builds it with `digest`; the session files it without knowing the source.
 
-**Mention**: someone else's latest comment (or review, or PR description) that @-mentions me, written after my latest comment or review on the PR. Pending until I comment, or for 21 days; it puts the PR in the Mentions tab, the count and the MCP queue.
+**Mention**: someone else's latest comment that @-mentions me (on GitHub also a review or the PR description), written after my latest comment, review or vote on the PR. Pending until I answer, or for 21 days; it puts the PR in the Mentions tab, the count and the MCP queue.
 
 **Related PR**: an open PR on the same source branch as one of mine, where I am not a reviewer. Shown in that branch's row; only Azure DevOps lists them today.
 

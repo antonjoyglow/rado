@@ -542,7 +542,14 @@ impl Session {
         items.sort_by(|a, b| b.score.cmp(&a.score).then(b.age_hours.cmp(&a.age_hours)));
         ws.items = items;
         ws.urls = urls;
-        ws.agent_drafts = self.store.agent_drafts(&self.settings.active_workspace, &commits);
+        let marks: HashMap<i64, String> = commits
+            .iter()
+            .map(|(id, commit)| {
+                let mentioned = ws.items.iter().find(|i| i.id == *id).and_then(|i| i.mention.as_ref()).map(|m| m.at);
+                (*id, queue::draft_mark(commit, mentioned))
+            })
+            .collect();
+        ws.agent_drafts = self.store.agent_drafts(&self.settings.active_workspace, &marks);
         ws.commits = commits;
         ws.threads_at = threads_at;
         self.polling = false;
@@ -734,7 +741,7 @@ impl Session {
                 state.backoff.remove(&Provider::Ado);
                 // PR ids repeat across organizations: a PR in the new one must not carry these threads.
                 for item in state.items.iter_mut().filter(|i| i.provider == Provider::Ado) {
-                    (item.comments, item.updated_at) = (None, None);
+                    (item.comments, item.updated_at, item.mention) = (None, None, None);
                 }
                 state.threads_at.clear();
             }
@@ -1409,15 +1416,17 @@ pub(crate) mod tests {
     fn saveWorkspace_newOrganization_leavesNoThreadsToCarry() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("save-workspace-org");
         let known = score::CommentStats { total: 2, open_threads: 0 };
-        let ado_item = ReviewItem { provider: Provider::Ado, comments: Some(known), ..pr(1, ReviewState::NeedsReview) };
-        let github_item = ReviewItem { comments: Some(known), ..pr(2, ReviewState::NeedsReview) };
+        let mention = Some(score::Mention { by: "ann".into(), at: Utc::now() });
+        let ado_item = ReviewItem { provider: Provider::Ado, comments: Some(known), mention: mention.clone(), ..pr(1, ReviewState::NeedsReview) };
+        let github_item = ReviewItem { comments: Some(known), mention: mention.clone(), ..pr(2, ReviewState::NeedsReview) };
         s.ws.items = vec![ado_item, github_item];
 
         let mut changed = s.settings.workspaces[0].clone();
         changed.azure_dev_ops.organization = "other".into();
         s.save_workspace(changed).expect("saved");
 
-        assert_eq!(s.ws.items.iter().map(|i| (i.id, i.comments)).collect::<Vec<_>>(), [(1, None), (2, Some(known))]);
+        let kept: Vec<_> = s.ws.items.iter().map(|i| (i.id, i.comments, i.mention.clone())).collect();
+        assert_eq!(kept, [(1, None, None), (2, Some(known), mention)]);
     }
 
     /// Workspace `id` on organization `acme`, with my vote on PR 101 at `sha0` and hidden PRs 101 (Azure DevOps) and 7

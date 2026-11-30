@@ -29,8 +29,8 @@ fragment pr on PullRequest {
 }
 fragment talk on PullRequest {
   body
-  recentComments: comments(last: 20) { nodes { author { login } body createdAt } }
-  recentReviews: reviews(last: 20) { nodes { author { login } body submittedAt } }
+  recentComments: comments(last: 20) { nodes { author { __typename login } body createdAt } }
+  recentReviews: reviews(last: 20) { nodes { author { __typename login } body submittedAt } }
 }
 query($watched: String!, $watching: Boolean!) {
   viewer { login }
@@ -330,19 +330,20 @@ fn items(fetched: &Fetched, now: DateTime<Utc>) -> (Vec<ReviewItem>, HashMap<i64
     (items, urls, threads)
 }
 
-/// The latest mention of me in the description, a comment or a review, unless I commented or reviewed since.
+/// The latest mention of me by a person in the description, a comment or a review, unless I commented or reviewed
+/// since. Bots (a CLA or welcome bot greeting the author) don't count.
 fn mention(pr: &PullRequest, viewer: &str) -> Option<Mention> {
-    let login = |c: char| c.is_ascii_alphanumeric() || c == '-';
     let is_me = |a: &Option<Login>| a.as_ref().is_some_and(|l| l.login.eq_ignore_ascii_case(viewer));
+    let says_me = |a: &Option<Login>, body: Option<&str>| {
+        let person = a.as_ref().is_none_or(|l| l.kind.as_deref() != Some("Bot"));
+        person && score::mentions(body.unwrap_or_default(), viewer, |c| c.is_ascii_alphanumeric() || c == '-')
+    };
     fn name(a: &Option<Login>) -> &str {
         a.as_ref().map_or("ghost", |l| l.login.as_str())
     }
-    let description = pr.body.as_deref().map(|body| (is_me(&pr.author), score::mentions(body, viewer, login), name(&pr.author), pr.created_at));
+    let description = pr.body.as_deref().map(|body| (is_me(&pr.author), says_me(&pr.author, Some(body)), name(&pr.author), pr.created_at));
     let said = [&pr.recent_comments, &pr.recent_reviews].into_iter().flatten().flat_map(|n| &n.nodes).flatten();
-    let said = said.filter_map(|s| {
-        let mentions_me = score::mentions(s.body.as_deref().unwrap_or_default(), viewer, login);
-        Some((is_me(&s.author), mentions_me, name(&s.author), s.created_at?))
-    });
+    let said = said.filter_map(|s| Some((is_me(&s.author), says_me(&s.author, s.body.as_deref()), name(&s.author), s.created_at?)));
     score::pending_mention(description.into_iter().chain(said))
 }
 
@@ -568,6 +569,13 @@ pub(crate) mod tests {
         let (items, threads) = polled(&body(vec![], vec![plain], vec![talking]));
         assert_eq!(items[0].state, ReviewState::Mine);
         assert!(threads[&1].mention.is_some());
+    }
+
+    #[test]
+    fn botMentioningMe_isNoMention() {
+        let mut pr = talking(node(1, "me", &[], &[]), "", &[("cla-bot", "@me please sign the CLA", 1)], &[]);
+        pr["recentComments"]["nodes"][0]["author"]["__typename"] = "Bot".into();
+        assert!(polled(&body(vec![], vec![], vec![pr])).1[&1].mention.is_none());
     }
 
     #[test]
