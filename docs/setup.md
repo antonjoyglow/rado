@@ -9,7 +9,7 @@
    - GitHub: paste the token. Optionally, add **Watched repos** (`owner/name`) to count every open PR in them as a review.
 
    Every field saves when you leave it, tokens also on Enter. Tokens go to Windows Credential Manager; **Remove…** beside a saved one deletes it and turns that source off.
-4. **Optional: link tickets.** Under **Tracker**, pick **Jira** and enter your site (`yourcompany.atlassian.net`), or **Linear** and enter your workspace (`yourteam`, as in `linear.app/yourteam`). Set **Team keys** (`ENG, OPS`) so only those keys become ticket chips.
+4. **Optional: link tickets.** Under **Tracker**, pick **Jira** and enter your site (`yourcompany.atlassian.net`), or **Linear** and enter your workspace (`yourteam`, as in `linear.app/yourteam`). Set **Team keys** (`ENG, OPS`): only those keys become ticket chips, and without them there are none.
 5. **Optional: more workspaces.** **+ Add workspace** adds another; switch with the chip in the list's header or **Ctrl+←** / **Ctrl+→**. Only the active workspace is polled and notifies.
 6. **Optional: the MCP server** for Claude review agents (Azure DevOps and GitHub PRs):
 

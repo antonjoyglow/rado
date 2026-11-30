@@ -16,7 +16,7 @@ export type ReviewItem = { key: string, members: Array<Member>,
  */
 newestAgeHours: number, 
 /**
- * The tracker's issue key in the branch name, such as `ABC-12` in `feature/ABC-12-login`; none without a tracker.
+ * The tracker's issue key in the branch name, such as `ABC-12` in `feature/ABC-12-login`; none without a tracker or its team keys.
  */
 ticket: string | null, 
 /**

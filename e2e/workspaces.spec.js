@@ -92,13 +92,13 @@ test.describe("ticket chip", () => {
   });
 
   test("a Linear chip names Linear", async ({ page }) => {
-    const ws = [workspace("a", "A", { tracker: { kind: "linear", workspace: "example", keys: [] } })];
+    const ws = [workspace("a", "A", { tracker: { kind: "linear", workspace: "example", keys: ["ENG"] } })];
     await open(page, snapshot({ settings: { workspaces: ws, activeWorkspace: "a" }, items: [item({ ticket: "ENG-7" })] }));
     await expect(page.getByRole("button", { name: "ENG-7" })).toHaveAttribute("title", "Open ENG-7 in Linear");
   });
 
   test("a failed ticket open goes to the status line", async ({ page }) => {
-    const ws = [workspace("a", "A", { tracker: { kind: "linear", workspace: "example", keys: [] } })];
+    const ws = [workspace("a", "A", { tracker: { kind: "linear", workspace: "example", keys: ["ENG"] } })];
     await open(page, snapshot({ settings: { workspaces: ws, activeWorkspace: "a" }, items: [item({ ticket: "ENG-7" })] }));
     await setFail(page, "open_ticket", "No tracker for this workspace");
     await page.getByRole("button", { name: "ENG-7" }).click();
