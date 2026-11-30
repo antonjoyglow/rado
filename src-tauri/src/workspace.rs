@@ -87,11 +87,21 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + De
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
-/// Each entry that is an object; every field is lenient, so a malformed one keeps its id, name and other sources,
-/// and its secrets and data folder stay reachable.
+/// Each entry that is an object. Every field is lenient, so a malformed one keeps the rest of its entry; should one
+/// still fail, the entry keeps its id and name, so its secrets and data folder stay reachable.
 pub fn lenient_workspaces<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Workspace>, D::Error> {
     let Value::Array(entries) = Value::deserialize(deserializer)? else { return Ok(Vec::new()) };
-    Ok(entries.into_iter().filter(Value::is_object).map(|entry| serde_json::from_value(entry).unwrap_or_default()).collect())
+    Ok(entries
+        .into_iter()
+        .filter(Value::is_object)
+        .map(|entry| {
+            serde_json::from_value(entry.clone()).unwrap_or_else(|_| Workspace {
+                id: entry["id"].as_str().unwrap_or_default().into(),
+                name: entry["name"].as_str().unwrap_or_default().into(),
+                ..Workspace::default()
+            })
+        })
+        .collect())
 }
 
 impl Workspace {

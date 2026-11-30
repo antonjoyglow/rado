@@ -1610,6 +1610,7 @@ pub(crate) mod tests {
         apply_ado(&mut s, approved_101());
         assert_eq!(s.ws.items[0].state, ReviewState::Approved, "the votes may be another organization's");
         assert_eq!((s.store.memory("a")[&101].commit.as_str(), recorded(&s, "a").as_deref()), ("sha1", Some("acme")));
+        assert_eq!(s.store.hidden("a"), store::Hidden::from([(7, Some(Provider::GitHub))]), "GitHub's hidden PR stays");
     }
 
     #[test]
