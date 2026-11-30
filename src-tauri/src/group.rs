@@ -105,21 +105,30 @@ pub fn shared_name(branch: &str) -> bool {
         || branch.strip_prefix("patch-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Groups my ranked PRs by source branch, adds the related PRs on those branches, and orders rows by score.
+/// The owner in a GitHub PR link, `https://github.com/{owner}/{repo}/pull/{n}`; none for any other shape.
+fn github_owner(url: &str) -> Option<&str> {
+    let mut parts = url.strip_prefix("https://github.com/")?.split('/');
+    let (owner, _repo, pull) = (parts.next()?, parts.next()?, parts.next()?);
+    (!owner.is_empty() && pull == "pull").then_some(owner)
+}
+
+/// Groups my ranked PRs by source branch, adds the related PRs on those branches, and orders rows by score. On GitHub,
+/// where Rado lists PRs from any repo, a branch joins only PRs under one owner, as in the MCP queue.
 /// Rows carry ticket keys only when the workspace has a tracker with team keys.
 pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, String>, tracker: &Tracker) -> Vec<ReviewRow> {
-    let mut groups: Vec<(Provider, &str, Vec<&ReviewItem>)> = Vec::new();
+    let mut groups: Vec<(Provider, Option<&str>, &str, Vec<&ReviewItem>)> = Vec::new();
     for item in items {
         let joinable = !shared_name(&item.branch);
-        match groups.iter_mut().find(|(provider, branch, _)| joinable && *provider == item.provider && *branch == item.branch) {
-            Some((_, _, members)) => members.push(item),
-            None => groups.push((item.provider, &item.branch, vec![item])),
+        let owner = (item.provider == Provider::GitHub).then(|| urls.get(&item.id).and_then(|u| github_owner(u))).flatten();
+        match groups.iter_mut().find(|(provider, o, branch, _)| joinable && *provider == item.provider && *o == owner && *branch == item.branch) {
+            Some((_, _, _, members)) => members.push(item),
+            None => groups.push((item.provider, owner, &item.branch, vec![item])),
         }
     }
 
     let mut rows: Vec<ReviewRow> = groups
         .into_iter()
-        .map(|(provider, branch, mut mine)| {
+        .map(|(provider, owner, branch, mut mine)| {
             // The lead names the row: its state picks the tab, its score places the row. A PR waiting on me leads, so a
             // row that counts as waiting also shows as the work waiting, not as the approved PR beside it; a review leads
             // a PR that waits only for a reply to a mention, which the Mentions tab shows anyway.
@@ -190,7 +199,12 @@ pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, Stri
                     agent_draft: None,
                 }))
                 .collect::<Vec<_>>();
-            let key = if members.len() > 1 { format!("branch:{provider:?}:{branch}") } else { format!("pr:{}", lead.id) };
+            // `:` can't appear in a git ref, so an owner's key can't equal another branch's.
+            let key = match owner {
+                _ if members.len() == 1 => format!("pr:{}", lead.id),
+                Some(owner) => format!("branch:{provider:?}:{owner}:{branch}"),
+                None => format!("branch:{provider:?}:{branch}"),
+            };
             let newest_age_hours = mine.iter().map(|m| m.age_hours).min().unwrap_or_default();
             let ticket = match tracker {
                 Tracker::None => None,
@@ -524,6 +538,49 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].key.as_str(), rows[0].members.len(), rows[0].members[0].number), ("pr:500", 1, 4));
         assert_eq!((rows[1].key.as_str(), rows[1].members.len()), ("branch:Ado:feature/x", 2), "Azure DevOps related PRs join only the Azure DevOps row");
+    }
+
+    /// A GitHub PR on `branch` in `owner/repo`, with its link.
+    fn github(id: i64, owner: &str, repo: &str, branch: &str) -> (ReviewItem, (i64, String)) {
+        let item = ReviewItem { provider: Provider::GitHub, ..item(id, repo, branch, 60 - id as i32) };
+        (item, (id, format!("https://github.com/{owner}/{repo}/pull/{id}")))
+    }
+
+    fn github_rows(prs: &[(ReviewItem, (i64, String))]) -> Vec<ReviewRow> {
+        let items: Vec<ReviewItem> = prs.iter().map(|(i, _)| i.clone()).collect();
+        group(&items, &[], &prs.iter().map(|(_, u)| u.clone()).collect(), &Tracker::None)
+    }
+
+    #[test]
+    fn group_githubBranchUnderTwoOwners_isOneRowPerOwner() {
+        let rows = github_rows(&[github(1, "acme", "web", "fix-typo"), github(2, "stranger", "docs", "fix-typo")]);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["pr:1", "pr:2"]);
+        assert_eq!(open_urls(&rows[1]), ["https://github.com/stranger/docs/pull/2#rado=fix-typo"], "no tab group with the other owner's PR");
+    }
+
+    #[test]
+    fn group_githubBranchAcrossOneOwnersRepos_isOneRow() {
+        let rows = github_rows(&[github(1, "acme", "web", "feature/x"), github(2, "acme", "api", "feature/x")]);
+        assert_eq!((rows.len(), rows[0].key.as_str(), rows[0].members.len()), (1, "branch:GitHub:acme:feature/x", 2));
+    }
+
+    #[test]
+    fn group_githubAggregatesOfTwoOwnersOnOneBranch_haveDistinctKeys() {
+        let rows = github_rows(&[
+            github(1, "acme", "web", "fix-typo"),
+            github(2, "other", "web", "fix-typo"),
+            github(3, "acme", "api", "fix-typo"),
+            github(4, "other", "api", "fix-typo"),
+        ]);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["branch:GitHub:acme:fix-typo", "branch:GitHub:other:fix-typo"]);
+        assert_eq!(rows[1].members.iter().map(|m| m.id).collect::<Vec<_>>(), [2, 4]);
+    }
+
+    #[test]
+    fn group_githubLinkWithoutAnOwner_groupsOnTheBranchAsBefore() {
+        let items = [on(Provider::GitHub, "feature/x"), ReviewItem { id: 2, ..on(Provider::GitHub, "feature/x") }];
+        let rows = group(&items, &[], &urls(&[1, 2]), &Tracker::None);
+        assert_eq!((rows.len(), rows[0].key.as_str()), (1, "branch:GitHub:feature/x"));
     }
 
     fn on(provider: Provider, branch: &str) -> ReviewItem {
