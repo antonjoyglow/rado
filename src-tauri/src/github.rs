@@ -211,6 +211,8 @@ pub struct Fetched {
     pub warning: Option<String>,
     /// Reviews waiting on me may be missing: an error, or a review search over 100 results.
     pub partial: bool,
+    /// Mentioned found more PRs than it returns.
+    capped: bool,
 }
 
 pub async fn fetch(token: &str, watched_repos: &[String]) -> Result<Fetched, SourceError> {
@@ -264,7 +266,8 @@ fn parse(body: &[u8]) -> Result<Fetched, String> {
         Some(Some(search)) => Some(search),
     };
     // Mentioned runs over for anyone mentioned on many open PRs; sorted by update, its first 50 hold the recent
-    // mentions, so it never warns.
+    // mentions, so it never warns. The PRs past them are still open, though, so hidden ones aren't pruned.
+    let capped = mentioned.issue_count > 50;
     let truncated = [Some(&requested), Some(&reviewed), Some(&mine), watched.as_ref()].iter().flatten().any(|s| s.issue_count > 100);
     // Mine counts too now: a mention on my own PR is queued.
     let partial = !messages.is_empty() || truncated;
@@ -295,7 +298,7 @@ fn parse(body: &[u8]) -> Result<Fetched, String> {
         (false, false) => Some(messages),
         (false, true) => Some(format!("{messages}; over 100 PRs in a search")),
     };
-    Ok(Fetched { viewer: data.viewer.login, prs, warning, partial })
+    Ok(Fetched { viewer: data.viewer.login, prs, warning, partial, capped })
 }
 
 /// The fetched PRs as a source poll. GitHub lists no related PRs.
@@ -307,6 +310,8 @@ pub fn digest(fetched: Fetched, now: DateTime<Utc>) -> SourcePoll {
         threads,
         related: Vec::new(),
         queue_refs: queue_refs(&fetched),
+        open: fetched.prs.iter().map(|(pr, _)| pr.database_id).collect(),
+        capped: fetched.capped,
         warning: fetched.warning.map(|w| format!("GitHub: {w}")),
         queue_partial: fetched.partial,
     }
@@ -586,11 +591,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mentionedSearchOver50_neitherWarnsNorIsPartial() {
-        let mut json: serde_json::Value = serde_json::from_slice(&body(vec![], vec![], vec![])).unwrap();
+    fn mentionedSearchOver50_neitherWarnsNorIsPartial_butIsCapped() {
+        let fetched = capped(&[]);
+        assert!(fetched.warning.is_none() && !fetched.partial && fetched.capped);
+        assert!(!requested(&[1]).capped);
+    }
+
+    /// A poll whose PRs all request my review directly, while the Mentioned search found over 50.
+    pub fn capped(ids: &[i64]) -> Fetched {
+        let mut json: serde_json::Value = serde_json::from_slice(&body(ids.iter().map(|&id| node(id, "a", &[ME], &[])).collect(), vec![], vec![])).unwrap();
         json["data"]["mentioned"]["issueCount"] = 400.into();
-        let fetched = parse(&serde_json::to_vec(&json).unwrap()).unwrap();
-        assert!(fetched.warning.is_none() && !fetched.partial);
+        parse(&serde_json::to_vec(&json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn digest_answeredMention_isNotListedButIsOpen() {
+        let pr = talking(node(1, "bo", &[], &[]), &[("ann", "@Me look", 3), ("Me", "done", 2)], &[]);
+        let poll = digest(parse(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr])).unwrap(), now());
+        assert!(poll.items.is_empty());
+        assert_eq!(poll.open, std::collections::HashSet::from([1]));
     }
 
     /// A poll whose PRs all request my review directly.

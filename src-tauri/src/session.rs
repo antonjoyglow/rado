@@ -496,6 +496,7 @@ impl Session {
         let mut fresh_sources = Vec::new();
         // Sources whose full list is in hand (fresh without a warning), and sources with no token saved.
         let mut answered: HashSet<Provider> = HashSet::new();
+        let mut open: HashSet<i64> = HashSet::new();
         let mut off: HashSet<Provider> = HashSet::new();
         let mut refs = HashMap::new();
         let mut missing = Vec::new();
@@ -544,10 +545,12 @@ impl Session {
                     fresh_sources.push((provider, poll.warning.is_some()));
                     match poll.warning {
                         Some(warning) => errors.push(warning),
+                        None if poll.capped => {}
                         None => {
                             answered.insert(provider);
                         }
                     }
+                    open.extend(&poll.open);
                     if poll.queue_partial {
                         missing.push(export::source_name(provider).to_string());
                     }
@@ -578,14 +581,14 @@ impl Session {
         items.sort_by(|a, b| b.score.cmp(&a.score).then(b.age_hours.cmp(&a.age_hours)));
         ws.items = items;
         ws.urls = urls;
-        let marks: HashMap<i64, String> = commits
+        let heads = commits
             .iter()
             .map(|(id, commit)| {
                 let mentioned = ws.items.iter().find(|i| i.id == *id).and_then(|i| i.mention.as_ref()).map(|m| m.at);
-                (*id, queue::draft_mark(commit, mentioned))
+                (*id, (commit.clone(), mentioned))
             })
             .collect();
-        ws.agent_drafts = self.store.agent_drafts(&self.settings.active_workspace, &marks);
+        ws.agent_drafts = self.store.agent_drafts(&self.settings.active_workspace, &heads);
         ws.commits = commits;
         ws.threads_at = threads_at;
         self.polling = false;
@@ -599,7 +602,7 @@ impl Session {
         if fresh_sources.is_empty() {
             return Some(applied);
         }
-        let pruned = prune_hidden(ws, &answered, &off);
+        let pruned = prune_hidden(ws, &answered, &open, &off);
         // After pruning, which learns the source of each listed one: the old organization's would hide the new one's.
         if forget {
             ws.hidden_source.retain(|_, source| *source == Provider::GitHub);
@@ -844,10 +847,10 @@ fn next_baseline(baseline: Option<&HashSet<i64>>, listed: &[&ReviewItem], partia
     (waiting, new)
 }
 
-/// Drops hidden PRs that closed: ones no longer listed by their source's full answer. A source that is off never
-/// answered, so its hidden PRs wait for it. A PR with no known source (hidden before sources were saved) goes once
+/// Drops hidden PRs that closed: ones their source's full answer neither listed nor fetched (`open`). A source that is
+/// off never answered, so its hidden PRs wait for it. A PR with no known source (hidden before sources were saved) goes once
 /// every source either answered or is off. True when the saved files must change.
-fn prune_hidden(ws: &mut WorkspaceState, answered: &HashSet<Provider>, off: &HashSet<Provider>) -> bool {
+fn prune_hidden(ws: &mut WorkspaceState, answered: &HashSet<Provider>, open: &HashSet<i64>, off: &HashSet<Provider>) -> bool {
     let mut changed = false;
     for item in ws.items.iter().filter(|i| ws.hidden.contains(&i.id)) {
         changed |= ws.hidden_source.insert(item.id, item.provider) != Some(item.provider);
@@ -855,7 +858,7 @@ fn prune_hidden(ws: &mut WorkspaceState, answered: &HashSet<Provider>, off: &Has
     let every = [Provider::Ado, Provider::GitHub].iter().all(|p| answered.contains(p) || off.contains(p));
     let before = ws.hidden.len();
     let (urls, sources) = (&ws.urls, &ws.hidden_source);
-    ws.hidden.retain(|id| urls.contains_key(id) || !sources.get(id).map_or(every, |p| answered.contains(p)));
+    ws.hidden.retain(|id| urls.contains_key(id) || open.contains(id) || !sources.get(id).map_or(every, |p| answered.contains(p)));
     let hidden = &ws.hidden;
     ws.hidden_source.retain(|id, _| hidden.contains(id));
     changed || ws.hidden.len() != before
@@ -1059,6 +1062,26 @@ pub(crate) mod tests {
         assert_eq!(drafts, [Some(group::AgentDraft { host: Some("d".into()) }), Some(group::AgentDraft { host: None }), None]);
         assert_eq!(s.draft_url(1), Ok("https://d/1".into()));
         assert!(s.draft_url(2).is_err() && s.draft_url(3).is_err());
+    }
+
+    #[test]
+    fn agentDrafts_reviewDraftedBeforeAMention_staysOnTheRowUntilTheReplyIsDrafted() {
+        let Fixture { mut s, dir, .. } = two_workspaces("agent-drafts-mention");
+        let ann = score::Mention { by: "Ann".into(), at: Utc::now() - chrono::Duration::hours(1) };
+        let mentioned = || {
+            let Poll::Fresh(mut fetched) = ado(vec![ado_pr(1, "b1", Some(10))]) else { unreachable!() };
+            fetched.threads = HashMap::from([(1, score::PrThreads { comments: score::CommentStats::default(), last_activity: None, mention: Some(ann.clone()) })]);
+            Poll::Fresh(fetched)
+        };
+        agent_files(&dir, &[(1, "sha1")], &[(1, "sha1", "https://d/review")]);
+
+        file(&mut s, mentioned(), Poll::Off);
+        assert_eq!(s.draft_url(1), Ok("https://d/review".into()));
+
+        let reply = queue::ReplyDraft { commit: "sha1".into(), mention: ann.at, url: Some("https://d/reply".into()) };
+        queue::write_json_atomic(&queue::workspace_dir(&dir.0, "a").join(queue::REPLY_DRAFTS_FILE), &queue::ReplyDrafts::from([(1, reply)])).unwrap();
+        file(&mut s, mentioned(), Poll::Off);
+        assert_eq!(s.draft_url(1), Ok("https://d/reply".into()));
     }
 
     #[test]
@@ -1751,6 +1774,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn applyPoll_cappedMentionedSearch_prunesNoHiddenGitHubPr() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("hide-capped");
+        poll(&mut s, &[1]);
+        let key = s.rows()[0].key.clone();
+        s.set_hidden(&key, true).expect("hidden");
+
+        file(&mut s, Poll::Off, Poll::Fresh(github::tests::capped(&[])));
+        assert_eq!(s.ws.hidden, ids(&[1]), "it may be open past Mentioned's first 50");
+
+        file(&mut s, Poll::Off, github(&[]));
+        assert_eq!(s.ws.hidden, ids(&[]), "closed");
+    }
+
+    #[test]
     fn setHidden_rowThatIsGone_isRefused() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("hide-gone");
         assert_eq!(s.set_hidden("nope", true), Err("That row is gone; refresh the list".into()));
@@ -2100,17 +2137,24 @@ pub(crate) mod tests {
     fn pruneHidden_learningASource_isSaved() {
         let mut ws = hidden_state();
         ws.urls.insert(1, "https://x/1".into());
-        assert!(prune_hidden(&mut ws, &complete(&[]), &complete(&[])), "1's source was learned, so the file changes");
+        assert!(prune_hidden(&mut ws, &complete(&[]), &HashSet::new(), &complete(&[])), "1's source was learned, so the file changes");
         assert_eq!(hidden_file(&ws), store::Hidden::from([(1, Some(Provider::Ado)), (2, Some(Provider::GitHub)), (3, None)]));
-        assert!(!prune_hidden(&mut ws, &complete(&[]), &complete(&[])));
+        assert!(!prune_hidden(&mut ws, &complete(&[]), &HashSet::new(), &complete(&[])));
     }
 
     #[test]
     fn pruneHidden_failedAzureDevOps_keepsItsHiddenPrs_andPrunesGitHubsClosedOnes() {
         let mut ws = hidden_state();
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::GitHub]), &complete(&[])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::GitHub]), &HashSet::new(), &complete(&[])));
         assert_eq!(ws.hidden, ids(&[1, 3]), "1 is Azure DevOps's, 3 has no known source while Azure DevOps failed");
         assert_eq!(ws.hidden_source.get(&1), Some(&Provider::Ado));
+    }
+
+    #[test]
+    fn pruneHidden_openButNoLongerListed_staysHidden() {
+        let mut ws = hidden_state();
+        prune_hidden(&mut ws, &complete(&[Provider::GitHub]), &ids(&[2]), &complete(&[]));
+        assert!(ws.hidden.contains(&2));
     }
 
     #[test]
@@ -2118,7 +2162,7 @@ pub(crate) mod tests {
         let mut ws = hidden_state();
         ws.items.clear();
         ws.hidden_source.insert(1, Provider::Ado);
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &complete(&[])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &HashSet::new(), &complete(&[])));
         assert_eq!(ws.hidden, ids(&[2, 3]));
     }
 
@@ -2126,7 +2170,7 @@ pub(crate) mod tests {
     fn pruneHidden_everySourceComplete_prunesWhatClosed_andKeepsWhatIsOpen() {
         let mut ws = hidden_state();
         ws.urls.insert(1, "https://x/1".into());
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado, Provider::GitHub]), &complete(&[])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado, Provider::GitHub]), &HashSet::new(), &complete(&[])));
         assert_eq!(ws.hidden, ids(&[1]));
         assert_eq!(ws.hidden_source.keys().copied().collect::<HashSet<_>>(), ids(&[1]));
     }
@@ -2135,7 +2179,7 @@ pub(crate) mod tests {
     fn pruneHidden_sourceTurnedOff_keepsItsHiddenPrs_butAnUnknownOneGoes() {
         let mut ws = hidden_state();
         ws.items.clear();
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &complete(&[Provider::GitHub])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &HashSet::new(), &complete(&[Provider::GitHub])));
         assert_eq!(ws.hidden, ids(&[2]), "2 is GitHub's, which is off; 1 closed on Azure DevOps; 3 has no source");
     }
 
