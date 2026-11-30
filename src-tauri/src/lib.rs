@@ -445,36 +445,29 @@ impl ink::Rado for AppHandle {
     }
 }
 
-/// Hands `open` to `run` and waits up to `wait` for it to start. One that hasn't started by then never runs, so
-/// "Couldn't open" stays true and trying again can't open the links twice; one that has started gets a little longer
-/// to finish, within the connection's time, and is taken as opening if it needs more. The error is fixed text: the
-/// opener's quotes the link.
+/// Hands `open` to `run` and waits up to `wait` for it. One that hasn't started by then never runs, so "Couldn't open"
+/// stays true and trying again can't open the links twice; one that has started is opening them. The error is fixed
+/// text: the opener's quotes the link.
 fn open_within(
     wait: Duration,
     run: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), String>,
     open: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::RecvTimeoutError;
     let claimed = std::sync::Arc::new(AtomicBool::new(false));
     let (sent, opened) = std::sync::mpsc::channel();
     let job_claimed = claimed.clone();
-    run(Box::new(move || {
+    let handed = run(Box::new(move || {
         if !job_claimed.swap(true, Ordering::SeqCst) {
             let _ = sent.send(open());
         }
-    }))?;
-    let outcome = match opened.recv_timeout(wait) {
-        Err(RecvTimeoutError::Timeout) if claimed.swap(true, Ordering::SeqCst) => match opened.recv_timeout(wait * 4 / 5) {
-            Err(RecvTimeoutError::Timeout) => Ok(Ok(())),
-            other => other,
-        },
-        other => other,
+    }));
+    let outcome = match handed.map(|()| opened.recv_timeout(wait)) {
+        Ok(Err(std::sync::mpsc::RecvTimeoutError::Timeout)) if claimed.swap(true, Ordering::SeqCst) => opened.try_recv().unwrap_or(Ok(())),
+        Ok(Ok(result)) => result,
+        _ => Err(String::new()),
     };
-    match outcome {
-        Ok(Ok(())) => Ok(()),
-        _ => Err("Couldn't open the link on the laptop".into()),
-    }
+    outcome.map_err(|_| "Couldn't open the link on the laptop".into())
 }
 
 // The pairing commands look up the network adapters, so they stay off the main thread.
@@ -819,6 +812,11 @@ mod tests {
     #[test]
     fn openWithin_jobDropped_answersCouldntOpen() {
         assert_eq!(open_via(|_| None), (Err(COULDNT_OPEN.into()), 0));
+    }
+
+    #[test]
+    fn openWithin_mainThreadRefusesTheJob_answersTheFixedText() {
+        assert_eq!(open_within(Duration::from_millis(50), |_| Err("event loop closed".into()), || Ok(())), Err(COULDNT_OPEN.into()));
     }
 
     #[test]

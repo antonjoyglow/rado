@@ -129,9 +129,12 @@ pub fn list(session: &Session) -> List {
 /// The folders below the data folder have no spaces, so a path ends at a space or the `:` before the error.
 fn without_paths(text: &str, data_dir: &std::path::Path) -> String {
     let (dir, dir_name) = (data_dir.display().to_string(), data_dir.file_name().unwrap_or_default().to_string_lossy());
+    if dir.is_empty() {
+        return text.to_string();
+    }
     let mut out = String::new();
     let mut rest = text;
-    while let Some(at) = rest.find(&dir).filter(|_| !dir.is_empty()) {
+    while let Some(at) = rest.find(&dir) {
         out.push_str(&rest[..at]);
         let tail = &rest[at + dir.len()..];
         let end = tail.find([' ', ':']).unwrap_or(tail.len());
