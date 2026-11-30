@@ -5,13 +5,17 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, FixedOffset};
 
-use crate::api::{Fetched, List, Row, Tab, Tier};
+use crate::api::{Acted, Action, Fetched, List, Row, Tab, Tier};
 use crate::config::Config;
 
 /// Lines per page: ten one-line items and two banners fit the Era Color's 483 logical pixels.
 pub const ITEMS_PER_PAGE: usize = 10;
 /// How long "Nothing new" answers a tap that had nothing to mark seen.
 const NOTHING_NEW_FOR: chrono::TimeDelta = chrono::TimeDelta::seconds(3);
+/// How long an action's outcome stays on screen.
+const NOTICE_FOR: chrono::TimeDelta = chrono::TimeDelta::seconds(10);
+/// The banner while Rado hasn't answered an action yet.
+pub const SENDING: &str = "Sending to Rado…";
 /// Tally dots that fit between the margins; the rest show as "+N".
 pub const TALLY_DOTS: usize = 30;
 
@@ -45,6 +49,12 @@ pub struct Model {
     page: usize,
     /// Until when a tap with nothing new says so.
     nothing_new_until: Option<DateTime<FixedOffset>>,
+    /// The row whose action sheet is open, as it was when tapped: the screen may lag the list.
+    sheet: Option<Row>,
+    /// The action Rado hasn't answered yet, and what it says once done. One at a time.
+    pending: Option<(Action, &'static str)>,
+    /// An action's outcome, and until when it shows.
+    notice: Option<(String, DateTime<FixedOffset>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +63,7 @@ pub enum View {
     Setup { problem: String },
     /// No list yet.
     Waiting { text: String },
-    List(ListView),
+    List(Box<ListView>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,12 +86,20 @@ pub struct ListView {
     pub hint: &'static str,
     /// "updated 14:12", Rado's last refresh in the device's time.
     pub updated: String,
-    /// The offline banner, then Rado's source error.
+    /// An action's progress or outcome, the offline banner, then Rado's source error.
     pub banners: Vec<String>,
     pub items: Vec<ItemView>,
     /// The page shown, from 1, and how many there are.
     pub page: usize,
     pub pages: usize,
+    pub sheet: Option<SheetView>,
+}
+
+/// The actions for a tapped item, with their labels, in the order they're drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetView {
+    pub title: String,
+    pub actions: Vec<(Action, &'static str)>,
 }
 
 /// The reviews waiting, in four steps, for the colour of the big number.
@@ -108,7 +126,75 @@ pub struct ItemView {
 
 impl Model {
     pub fn new(config: Result<Config, String>) -> Self {
-        Model { config, link: Link::Connecting, list: None, heard_at: None, seen: HashSet::new(), page: 0, nothing_new_until: None }
+        Model {
+            config,
+            link: Link::Connecting,
+            list: None,
+            heard_at: None,
+            seen: HashSet::new(),
+            page: 0,
+            nothing_new_until: None,
+            sheet: None,
+            pending: None,
+            notice: None,
+        }
+    }
+
+    /// A tap on the `index`th line of the page opens its action sheet, unless an action is still on its way.
+    pub fn tap(&mut self, index: usize) {
+        if self.pending.is_none() {
+            self.sheet = self.waiting().get(self.page * ITEMS_PER_PAGE + index).map(|&row| row.clone());
+        }
+    }
+
+    pub fn close_sheet(&mut self) {
+        self.sheet = None;
+    }
+
+    /// Starts `action`, on the sheet's row unless it is `Refresh`, and gives the network thread what to send: the
+    /// action and the row's key. Nothing while another action is on its way, or with no sheet open for a row action.
+    pub fn choose(&mut self, action: Action) -> Option<(Action, Option<String>)> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let (key, done) = match action {
+            Action::Refresh => (None, "Rado is refreshing"),
+            _ => {
+                let row = self.sheet.take()?;
+                let done = match action {
+                    Action::Open => "Opened on laptop",
+                    Action::Ticket => "Ticket opened on laptop",
+                    Action::Draft => "Draft opened on laptop",
+                    _ if row.holds_mine => "Hidden",
+                    _ => "Marked not mine",
+                };
+                (Some(row.key), done)
+            }
+        };
+        self.pending = Some((action, done));
+        self.notice = None;
+        Some((action, key))
+    }
+
+    /// Rado answered the action on its way, or couldn't be reached. True when the list should be fetched now: when
+    /// the row was gone, which reloads instead of showing an error, and after any hide, so the item leaves the page,
+    /// since a hide that failed to save or whose answer was lost may still have happened.
+    pub fn acted(&mut self, result: Result<Acted, Failure>, now: DateTime<FixedOffset>) -> bool {
+        let Some((action, done)) = self.pending.take() else {
+            return false;
+        };
+        let text = match result {
+            Ok(Acted::Gone) => return true,
+            Ok(Acted::Unauthorized) => {
+                self.link = Link::Rejected;
+                return false;
+            }
+            Ok(Acted::Done) => done.to_string(),
+            Err(Failure::Answer(text)) => text,
+            Err(Failure::Unreachable) => "Couldn't reach Rado".to_string(),
+        };
+        self.notice = Some((text, now + NOTICE_FOR));
+        action == Action::Hide
     }
 
     pub fn fetched(&mut self, fetched: Fetched, now: DateTime<FixedOffset>) {
@@ -175,7 +261,16 @@ impl Model {
             return View::Waiting { text };
         };
         let mut banners = Vec::new();
-        if let (Link::Failing(failure), Some(heard_at)) = (&self.link, self.heard_at) {
+        // An action's banner takes the offline one's place for a while, so two banners still fit.
+        if self.pending.is_some() {
+            banners.push(SENDING.to_string());
+        } else if let Some((text, until)) = &self.notice
+            // Bounded both ways, as "Nothing new" is.
+            && now < *until
+            && *until - now <= NOTICE_FOR
+        {
+            banners.push(text.clone());
+        } else if let (Link::Failing(failure), Some(heard_at)) = (&self.link, self.heard_at) {
             let from = heard_at.with_timezone(&now.timezone()).format("%H:%M");
             banners.push(match failure {
                 Failure::Unreachable => format!("Offline, list from {from}"),
@@ -198,7 +293,7 @@ impl Model {
             28..=39 => ("Stacking up", Heat::Hot),
             _ => ("Review avalanche!", Heat::Hot),
         };
-        View::List(ListView {
+        View::List(Box::new(ListView {
             workspace: list.workspace.clone(),
             reviews: list.counts.reviews,
             mine: list.counts.mine,
@@ -236,7 +331,18 @@ impl Model {
                 .collect(),
             page: self.page + 1,
             pages: self.pages(),
-        })
+            sheet: self.sheet.as_ref().map(|row| {
+                let mut actions = vec![(Action::Open, "Open on laptop")];
+                if row.ticket.is_some() {
+                    actions.push((Action::Ticket, "Ticket"));
+                }
+                if row.draft.as_ref().is_some_and(|d| d.linked) {
+                    actions.push((Action::Draft, "Draft"));
+                }
+                actions.push((Action::Hide, if row.holds_mine { "Hide" } else { "Not mine" }));
+                SheetView { title: row.title.clone(), actions }
+            }),
+        }))
     }
 
     /// What the counter counts, reviews first and then my own PRs, each in Rado's order.
@@ -278,7 +384,17 @@ mod tests {
     }
 
     fn row(key: &str, tab: Tab, waiting: bool) -> Row {
-        Row { key: key.into(), tab, tier: Tier::Normal, title: format!("Change {key}"), age_hours: 5, waiting, draft: None }
+        Row {
+            key: key.into(),
+            tab,
+            tier: Tier::Normal,
+            title: format!("Change {key}"),
+            ticket: None,
+            age_hours: 5,
+            waiting,
+            holds_mine: tab == Tab::Mine,
+            draft: None,
+        }
     }
 
     fn list_of(rows: Vec<Row>) -> Fetched {
@@ -302,7 +418,7 @@ mod tests {
 
     fn shown(model: &Model, now: &str) -> ListView {
         match model.view(at(now)) {
-            View::List(view) => view,
+            View::List(view) => *view,
             other => panic!("not a list: {other:?}"),
         }
     }
@@ -514,11 +630,175 @@ mod tests {
         assert_eq!(titles(&shown(&model, "14:14")), ["Change a"]);
     }
 
+    fn sheet(model: &Model) -> Option<SheetView> {
+        shown(model, "14:12").sheet
+    }
+
+    #[test]
+    fn tap_opensTheItemsSheet_withTheActionsItsFactsAllow() {
+        let full = Row { ticket: Some("ABC-12".into()), draft: Some(Draft { linked: true }), ..row("r", Tab::Other, true) };
+        let unlinked = Row { draft: Some(Draft { linked: false }), ..row("u", Tab::ReReview, true) };
+        let mut model = loaded(vec![full, unlinked, row("m", Tab::Mine, true)]);
+        assert_eq!(sheet(&model), None);
+
+        model.tap(0);
+        let expected = vec![(Action::Open, "Open on laptop"), (Action::Ticket, "Ticket"), (Action::Draft, "Draft"), (Action::Hide, "Not mine")];
+        assert_eq!(sheet(&model), Some(SheetView { title: "Change r".into(), actions: expected }));
+        model.tap(1);
+        assert_eq!(sheet(&model).unwrap().actions, [(Action::Open, "Open on laptop"), (Action::Hide, "Not mine")], "no ticket, no linked draft");
+        model.tap(2);
+        assert_eq!(sheet(&model).unwrap().actions, [(Action::Open, "Open on laptop"), (Action::Hide, "Hide")], "mine is hidden, not disowned");
+
+        model.close_sheet();
+        assert_eq!(sheet(&model), None);
+        model.tap(3);
+        assert_eq!(sheet(&model), None, "below the last line");
+    }
+
+    #[test]
+    fn tap_onTheSecondPage_isForThatPagesItem() {
+        let mut model = loaded((0..12).map(|i| row(&format!("r{i}"), Tab::Other, true)).collect());
+        model.turn_page(true);
+        model.tap(1);
+        assert_eq!(sheet(&model).unwrap().title, "Change r11");
+    }
+
+    #[test]
+    fn choose_sendsTheTappedRowsKey_evenIfTheListMovedSince() {
+        let mut model = loaded(vec![row("a", Tab::Other, true), row("b", Tab::Other, true)]);
+        model.tap(1);
+        model.fetched(list_of(vec![row("new", Tab::Other, true), row("a", Tab::Other, true), row("b", Tab::Other, true)]), at("14:13"));
+        assert_eq!(model.choose(Action::Open), Some((Action::Open, Some("b".into()))));
+        assert_eq!(sheet(&model), None, "the sheet closes");
+    }
+
+    #[test]
+    fn anAction_isPending_thenConfirmed_forAFewSeconds_andReloadsTheList() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        model.tap(0);
+        assert_eq!(model.choose(Action::Hide), Some((Action::Hide, Some("a".into()))));
+        assert_eq!(shown(&model, "14:12").banners, [SENDING]);
+
+        model.tap(0);
+        assert_eq!(sheet(&model), None, "one action at a time");
+        assert_eq!(model.choose(Action::Refresh), None);
+
+        assert!(model.acted(Ok(Acted::Done), at("14:12")), "the hidden item leaves once the list reloads");
+        assert_eq!(shown(&model, "14:12").banners, ["Marked not mine"]);
+        let at_seconds = |s: u32| DateTime::parse_from_rfc3339(&format!("2026-11-25T14:12:{s:02}+02:00")).unwrap();
+        assert!(matches!(model.view(at_seconds(9)), View::List(view) if view.banners == ["Marked not mine"]), "still there at 9 s");
+        assert!(matches!(model.view(at_seconds(10)), View::List(view) if view.banners.is_empty()), "gone after 10 s");
+        assert!(matches!(model.view(at("14:11")), View::List(view) if view.banners.is_empty()), "the clock jumped back");
+
+        model.choose(Action::Refresh);
+        assert_eq!(shown(&model, "14:12").banners, [SENDING], "the next action replaces the last one's outcome");
+    }
+
+    #[test]
+    fn onlyAHide_reloadsTheList_otherActionsChangeNothingItShows() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        for action in [Action::Open, Action::Ticket, Action::Draft] {
+            model.tap(0);
+            model.choose(action);
+            assert!(!model.acted(Ok(Acted::Done), at("14:12")), "{action:?}");
+        }
+        model.choose(Action::Refresh);
+        assert!(!model.acted(Ok(Acted::Done), at("14:12")), "the poll it asks for takes longer than a reload");
+    }
+
+    #[test]
+    fn aHideThatFailedOrGotNoAnswer_stillReloads_sinceRadoMayHaveHiddenIt() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        for failure in [Failure::Answer("Changed, but not saved: Rado couldn't save the hidden list".into()), Failure::Unreachable] {
+            model.tap(0);
+            model.choose(Action::Hide);
+            assert!(model.acted(Err(failure.clone()), at("14:12")), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn anOutcomeWithNothingPending_isIgnored() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        assert!(!model.acted(Ok(Acted::Gone), at("14:12")));
+        assert!(shown(&model, "14:12").banners.is_empty());
+    }
+
+    #[test]
+    fn anActionsOutcome_takesTheOfflineBannersPlace_forAWhile() {
+        let mut model = Model::new(Ok(config()));
+        let Fetched::Changed { mut list, etag } = list_of(vec![]) else { unreachable!() };
+        list.error = Some("Azure DevOps: 503".into());
+        model.fetched(Fetched::Changed { list, etag }, at("14:12"));
+        model.failed(Failure::Unreachable);
+        model.choose(Action::Refresh);
+        model.acted(Err(Failure::Unreachable), at("14:13"));
+        assert_eq!(shown(&model, "14:13").banners, ["Couldn't reach Rado", "Azure DevOps: 503"]);
+        assert_eq!(shown(&model, "14:14").banners, ["Offline, list from 14:12", "Azure DevOps: 503"]);
+    }
+
+    #[test]
+    fn eachAction_saysWhatItDid() {
+        let mut model = loaded(vec![Row { ticket: Some("T-1".into()), draft: Some(Draft { linked: true }), ..row("a", Tab::Other, true) }, row("m", Tab::Mine, true)]);
+        let mut done = |index, action| {
+            model.tap(index);
+            model.choose(action).unwrap();
+            model.acted(Ok(Acted::Done), at("14:12"));
+            shown(&model, "14:12").banners
+        };
+        assert_eq!(done(0, Action::Open), ["Opened on laptop"]);
+        assert_eq!(done(0, Action::Ticket), ["Ticket opened on laptop"]);
+        assert_eq!(done(0, Action::Draft), ["Draft opened on laptop"]);
+        assert_eq!(done(1, Action::Hide), ["Hidden"]);
+    }
+
+    #[test]
+    fn refresh_needsNoSheet() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        assert_eq!(model.choose(Action::Open), None, "a row action needs a tapped row");
+        assert_eq!(model.choose(Action::Refresh), Some((Action::Refresh, None)));
+        model.acted(Ok(Acted::Done), at("14:12"));
+        assert_eq!(shown(&model, "14:12").banners, ["Rado is refreshing"]);
+    }
+
+    #[test]
+    fn aFailedAction_showsRadosTextOrThatRadoWasUnreachable_withoutReloading() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        model.tap(0);
+        model.choose(Action::Ticket);
+        assert!(!model.acted(Err(Failure::Answer("Set this workspace's tracker in settings".into())), at("14:12")));
+        assert_eq!(shown(&model, "14:12").banners, ["Set this workspace's tracker in settings"]);
+
+        model.tap(0);
+        model.choose(Action::Open);
+        assert!(!model.acted(Err(Failure::Unreachable), at("14:12")));
+        assert_eq!(shown(&model, "14:12").banners, ["Couldn't reach Rado"]);
+    }
+
+    #[test]
+    fn aGoneRow_reloadsTheList_insteadOfShowingAnError() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        model.tap(0);
+        model.choose(Action::Open);
+        assert!(model.acted(Ok(Acted::Gone), at("14:12")));
+        let view = shown(&model, "14:12");
+        assert_eq!((view.banners.len(), view.sheet), (0, None));
+        model.tap(0);
+        assert!(sheet(&model).is_some(), "nothing pending any more");
+    }
+
+    #[test]
+    fn anActionWithARejectedToken_isSetup() {
+        let mut model = loaded(vec![row("a", Tab::Other, true)]);
+        model.choose(Action::Refresh);
+        assert!(!model.acted(Ok(Acted::Unauthorized), at("14:12")));
+        assert!(matches!(model.view(at("14:12")), View::Setup { problem } if problem.contains("rejected the token")));
+    }
+
     #[test]
     fn age_readsLikeTheListWindow() {
         let mut fresh = row("a", Tab::Other, true);
         fresh.age_hours = 0;
-        fresh.draft = Some(Draft {});
+        fresh.draft = Some(Draft { linked: false });
         let mut old = row("b", Tab::Other, true);
         old.age_hours = 50;
         let view = shown(&loaded(vec![fresh, old]), "14:12");

@@ -964,13 +964,21 @@ pub(crate) mod tests {
         Fixture { s, secrets, dir }
     }
 
-    /// A session whose active workspace, `Acme`, lists `items` as refreshed at `refreshed`, with the agent drafts
-    /// marked on them. The folder goes when the `TempDir` is dropped.
-    pub(crate) fn listing(name: &str, items: Vec<ReviewItem>, drafts: HashMap<i64, Option<String>>, refreshed: DateTime<Utc>) -> (Session, TempDir) {
+    /// A session whose active workspace, `Acme` with a Jira tracker, lists `items` as refreshed at `refreshed`, with
+    /// their links and the agent drafts marked on them. The folder goes when the `TempDir` is dropped.
+    pub(crate) fn listing(
+        name: &str,
+        items: Vec<ReviewItem>,
+        urls: HashMap<i64, String>,
+        drafts: HashMap<i64, Option<String>>,
+        refreshed: DateTime<Utc>,
+    ) -> (Session, TempDir) {
         let Fixture { mut s, dir, .. } = two_workspaces(name);
         s.settings.workspaces[0].name = "Acme".into();
+        s.settings.workspaces[0].tracker = Tracker::Jira { site: "acme.atlassian.net".into(), keys: vec!["ABC".into()] };
         s.ws.hidden = items.iter().filter(|i| i.hidden).map(|i| i.id).collect();
         s.ws.items = items;
+        s.ws.urls = urls;
         s.ws.agent_drafts = drafts;
         s.ws.last_refreshed = Some(refreshed);
         (s, dir)

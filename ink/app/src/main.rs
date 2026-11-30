@@ -8,9 +8,10 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use ink_core::api::Tier as CoreTier;
+use ink_core::api::{Action, Tier as CoreTier};
 use ink_core::config;
 use ink_core::model::{Heat as CoreHeat, Model, View};
+use net::{Command, Outcome};
 use slint::{ModelRc, SharedString, VecModel};
 
 slint::include_modules!();
@@ -27,8 +28,9 @@ fn run(config_path: &str) -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui.set_config_path(config_path.into());
     let (tx, rx) = mpsc::channel();
+    let (commands, commands_rx) = mpsc::channel();
     if let Ok(config) = &config {
-        net::spawn(config.clone(), tx);
+        net::spawn(config.clone(), tx, commands_rx);
     }
     let model = Rc::new(RefCell::new(Model::new(config)));
     let shown: Rc<RefCell<Option<View>>> = Rc::default();
@@ -61,6 +63,43 @@ fn run(config_path: &str) -> Result<(), slint::PlatformError> {
             render();
         }
     });
+    ui.on_tap({
+        let (model, render) = (model.clone(), render.clone());
+        move |index| {
+            model.borrow_mut().tap(index as usize);
+            render();
+        }
+    });
+    ui.on_close_sheet({
+        let (model, render) = (model.clone(), render.clone());
+        move || {
+            model.borrow_mut().close_sheet();
+            render();
+        }
+    });
+    let choose = Rc::new({
+        let (model, render, commands) = (model.clone(), render.clone(), commands.clone());
+        move |action| {
+            if let Some((action, key)) = model.borrow_mut().choose(action) {
+                let _ = commands.send(Command::Act(action, key));
+            }
+            render();
+        }
+    });
+    ui.on_act({
+        let (shown, choose) = (shown.clone(), choose.clone());
+        move |index| {
+            // The sheet's buttons are the ones last drawn.
+            let action = match shown.borrow().as_ref() {
+                Some(View::List(list)) => list.sheet.as_ref().and_then(|s| s.actions.get(index as usize)).map(|&(action, _)| action),
+                _ => None,
+            };
+            if let Some(action) = action {
+                choose(action);
+            }
+        }
+    });
+    ui.on_refresh(move || choose(Action::Refresh));
     ui.on_exit(|| {
         let _ = slint::quit_event_loop();
     });
@@ -70,9 +109,15 @@ fn run(config_path: &str) -> Result<(), slint::PlatformError> {
         let (model, render) = (model.clone(), render.clone());
         move || {
             for outcome in rx.try_iter() {
+                let mut model = model.borrow_mut();
                 match outcome {
-                    Ok(fetched) => model.borrow_mut().fetched(fetched, now()),
-                    Err(failure) => model.borrow_mut().failed(failure),
+                    Outcome::Listed(Ok(fetched)) => model.fetched(fetched, now()),
+                    Outcome::Listed(Err(failure)) => model.failed(failure),
+                    Outcome::Acted(result) => {
+                        if model.acted(result, now()) {
+                            let _ = commands.send(Command::Reload);
+                        }
+                    }
                 }
             }
             render();
@@ -136,6 +181,12 @@ fn draw(ui: &AppWindow, view: &View) {
             ui.set_items(ModelRc::new(VecModel::from(items)));
             ui.set_page(list.page as i32);
             ui.set_pages(list.pages as i32);
+            ui.set_sheet_open(list.sheet.is_some());
+            if let Some(sheet) = &list.sheet {
+                ui.set_sheet_title(sheet.title.as_str().into());
+                let labels: Vec<SharedString> = sheet.actions.iter().map(|&(_, label)| label.into()).collect();
+                ui.set_sheet_actions(ModelRc::new(VecModel::from(labels)));
+            }
         }
     }
 }

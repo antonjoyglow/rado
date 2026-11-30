@@ -12,17 +12,23 @@
       "tab": "needsReview",
       "tier": "urgent",
       "title": "Change 1",
+      "ticket": "ABC-12",
       "ageHours": 30,
       "waiting": true,
-      "draft": {}
+      "holdsMine": false,
+      "draft": {
+        "linked": true
+      }
     },
     {
       "key": "pr:8",
       "tab": "hidden",
       "tier": "low",
       "title": "Change 8",
+      "ticket": null,
       "ageHours": 2,
       "waiting": false,
+      "holdsMine": false,
       "draft": null
     },
     {
@@ -30,8 +36,10 @@
       "tab": "reReview",
       "tier": "normal",
       "title": "Change 4",
+      "ticket": null,
       "ageHours": 12,
       "waiting": true,
+      "holdsMine": false,
       "draft": null
     },
     {
@@ -39,17 +47,23 @@
       "tab": "needsReview",
       "tier": "normal",
       "title": "Change 2",
+      "ticket": null,
       "ageHours": 48,
       "waiting": true,
-      "draft": {}
+      "holdsMine": true,
+      "draft": {
+        "linked": false
+      }
     },
     {
       "key": "pr:7",
       "tab": "mine",
       "tier": "normal",
       "title": "Change 7",
+      "ticket": null,
       "ageHours": 5,
       "waiting": false,
+      "holdsMine": true,
       "draft": null
     },
     {
@@ -57,8 +71,10 @@
       "tab": "mine",
       "tier": "normal",
       "title": "Change 6",
+      "ticket": null,
       "ageHours": 50,
       "waiting": true,
+      "holdsMine": true,
       "draft": null
     },
     {
@@ -66,8 +82,10 @@
       "tab": "approved",
       "tier": "normal",
       "title": "Change 9",
+      "ticket": null,
       "ageHours": 72,
       "waiting": false,
+      "holdsMine": false,
       "draft": null
     }
   ]
