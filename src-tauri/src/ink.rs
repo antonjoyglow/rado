@@ -2,8 +2,9 @@
 //! token exists. It only reads: `GET /v1/list` answers from the same session the list window shows.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -22,6 +23,7 @@ pub const PORT: u16 = 7878;
 const TOKEN_KEY: &str = "ink-token";
 const MAX_REQUEST: usize = 16 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTIONS_PER_PEER: usize = 4;
 /// How often the listener checks whether the Wi-Fi address changed, and retries after it couldn't listen.
 const ADDRESS_CHECK: Duration = Duration::from_secs(60);
 
@@ -251,15 +253,53 @@ async fn serve<R: Rado + Clone + Send + 'static>(stream: &mut (impl AsyncRead + 
     let _ = stream.shutdown().await;
 }
 
-/// One connection at a time, each cut off after `CONNECTION_TIMEOUT`: there is one device, and it bounds what a
-/// stranger on the network can hold open. Returns when the listener fails, so `run` binds again.
+/// One open connection from `peer`; the count drops with it.
+struct Slot {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    peer: IpAddr,
+}
+
+impl Slot {
+    fn take(open: &Arc<Mutex<HashMap<IpAddr, usize>>>, peer: IpAddr) -> Option<Self> {
+        let mut counts = open.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(peer).or_default();
+        (*count < CONNECTIONS_PER_PEER).then(|| {
+            *count += 1;
+            Slot { open: open.clone(), peer }
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut counts = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.get_mut(&self.peer).expect("a slot's peer is counted");
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.peer);
+        }
+    }
+}
+
+/// Serves each connection on its own task, cut off after `CONNECTION_TIMEOUT`, so a stranger on the network who
+/// connects and sends nothing can't keep the device waiting; a per-address limit bounds what one host can hold open
+/// without crowding out the device's own address. A task outlives the listener and reads the token when its request
+/// arrives, so a request that arrives after Remove gets 401. Returns when the listener fails, so `run` binds again.
 async fn accept<R: Rado + Clone + Send + 'static>(listener: TcpListener, rado: R, token: watch::Receiver<Option<String>>) {
+    let open = Arc::new(Mutex::new(HashMap::new()));
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
+        let Ok((mut stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_secs(1)).await;
             return;
         };
-        let _ = tokio::time::timeout(CONNECTION_TIMEOUT, serve(&mut stream, rado.clone(), &token)).await;
+        let Some(slot) = Slot::take(&open, peer.ip()) else {
+            continue;
+        };
+        let (rado, token) = (rado.clone(), token.clone());
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _ = tokio::time::timeout(CONNECTION_TIMEOUT, serve(&mut stream, rado, &token)).await;
+        });
     }
 }
 
@@ -676,6 +716,70 @@ mod tests {
         client.read_to_string(&mut answer).await.unwrap();
 
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn accept_aSilentConnection_doesntKeepTheDeviceWaiting() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let rado = fake("silent");
+        let (_sender, token) = watch::channel(Some(TOKEN.to_string()));
+        tokio::spawn(accept(listener, rado, token));
+
+        let _silent = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut device = tokio::net::TcpStream::connect(address).await.unwrap();
+        device.write_all(format!("GET /v1/list HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(1), device.read_to_string(&mut answer)).await.expect("the device waited").unwrap();
+
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn accept_oneAddress_holdsAtMostFourConnections_untilOneCloses() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_sender, token) = watch::channel(Some(TOKEN.to_string()));
+        tokio::spawn(accept(listener, fake("limit"), token));
+        let ask = || async move {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let _ = client.write_all(format!("GET /v1/list HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await;
+            let mut answer = String::new();
+            let _ = tokio::time::timeout(Duration::from_secs(1), client.read_to_string(&mut answer)).await.expect("no answer");
+            answer
+        };
+
+        let mut silent = Vec::new();
+        for _ in 0..CONNECTIONS_PER_PEER {
+            silent.push(tokio::net::TcpStream::connect(address).await.unwrap());
+        }
+        assert_eq!(ask().await, "", "a fifth connection is closed unanswered");
+        silent.pop();
+
+        let mut answered = false;
+        for _ in 0..50 {
+            if ask().await.starts_with("HTTP/1.1 200 OK\r\n") {
+                answered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(answered, "a closed connection frees its place");
+    }
+
+    /// Remove then pair again binds while a connection from the old listener is still open.
+    #[tokio::test]
+    async fn accept_aConnectionOutlivingItsListener_doesntBlockBindingAgain() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_sender, token) = watch::channel(Some(TOKEN.to_string()));
+        let serving = tokio::spawn(accept(listener, fake("rebind"), token));
+        let _silent = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        serving.abort();
+        let _ = serving.await;
+
+        TcpListener::bind(address).await.expect("binds again");
     }
 
     /// Whether connecting to `at` succeeds (`open`) or fails within about two seconds.
