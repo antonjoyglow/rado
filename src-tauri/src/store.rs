@@ -462,14 +462,17 @@ impl Store {
         queue::workspace_dir(&self.data_dir, id)
     }
 
+    /// Refused in a frozen run, whose workspace ids are never saved: the folder would be left behind.
     fn write_in(&self, id: &str, name: &str, bytes: &impl Serialize) -> Result<(), String> {
+        self.writable()?;
         let dir = self.workspace_dir(id);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         queue::write_json_atomic(&dir.join(name), bytes)
     }
 
+    /// A damaged `votes.json` is copied aside first, since the next save replaces it.
     pub fn memory(&self, id: &str) -> VoteMemory {
-        queue::read_json(&self.workspace_dir(id).join(MEMORY_FILE)).unwrap_or_default()
+        read_keeping_damaged(&self.workspace_dir(id), MEMORY_FILE)
     }
 
     pub fn save_memory(&self, id: &str, memory: &VoteMemory) -> Result<(), String> {
@@ -480,16 +483,7 @@ impl Store {
     /// A damaged `hidden.json` is copied aside first, since the next save replaces it.
     pub fn hidden(&self, id: &str) -> Hidden {
         let dir = self.workspace_dir(id);
-        let file = dir.join(HIDDEN_FILE);
-        let ids: HashSet<i64> = match queue::read_json_file(&file) {
-            Ok(ids) => ids.unwrap_or_default(),
-            Err(e) => {
-                if let ReadError::Invalid(_) = e {
-                    let _ = std::fs::read(&file).and_then(|bytes| copy_aside(&bytes, &dir, "hidden.unreadable"));
-                }
-                HashSet::new()
-            }
-        };
+        let ids: HashSet<i64> = read_keeping_damaged(&dir, HIDDEN_FILE);
         let sources: HashMap<String, Value> = queue::read_json(&dir.join(HIDDEN_SOURCES_FILE)).unwrap_or_default();
         let source = |id: i64| sources.get(&id.to_string()).and_then(|v| serde_json::from_value(v.clone()).ok());
         ids.into_iter().map(|id| (id, source(id))).collect()
@@ -504,12 +498,14 @@ impl Store {
     }
 
     /// The Azure DevOps organization the votes and the Azure DevOps hidden PRs belong to. A file of its own, so the
-    /// shapes 0.10.0 reads stay as they are. An error while it can't be read; a damaged one counts as none.
+    /// shapes 0.10.0 reads stay as they are. An error while it can't be read. A damaged one names an unknown
+    /// organization (`""`), so the first answer forgets the votes and hidden PRs rather than apply them to PRs of
+    /// another organization that have the same ids.
     pub fn vote_organization(&self, id: &str) -> Result<Option<String>, String> {
         match queue::read_json_file(&self.workspace_dir(id).join(VOTES_ORGANIZATION_FILE)) {
             Ok(organization) => Ok(organization),
             Err(queue::ReadError::Unreadable(e)) => Err(e),
-            Err(queue::ReadError::Invalid(_)) => Ok(None),
+            Err(queue::ReadError::Invalid(_)) => Ok(Some(String::new())),
         }
     }
 
@@ -579,6 +575,22 @@ impl Store {
         match std::fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", dir.display())),
             _ => Ok(()),
+        }
+    }
+}
+
+/// `dir/name`, or the default when it is missing or can't be read; a damaged one is copied aside as
+/// `<name without .json>.unreadable-<hash>.json`.
+fn read_keeping_damaged<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
+    let file = dir.join(name);
+    match queue::read_json_file(&file) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(e) => {
+            if let ReadError::Invalid(_) = e {
+                let stem = format!("{}.unreadable", name.trim_end_matches(".json"));
+                let _ = std::fs::read(&file).and_then(|bytes| copy_aside(&bytes, dir, &stem));
+            }
+            T::default()
         }
     }
 }
@@ -876,6 +888,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn load_damagedFile_writesNoWorkspaceFileThisRun() {
+        let dir = TempDir::new("frozen-workspace-files");
+        std::fs::write(dir.0.join("settings.json"), "{").unwrap();
+        let store = store(&dir, &MemorySecrets::default());
+        let id = store.load().settings.active_workspace;
+
+        assert!(store.save_vote_organization(&id, "acme").is_err());
+        assert!(store.save_hidden(&id, &Hidden::new()).is_err());
+        assert!(!queue::workspace_dir(&dir.0, &id).exists(), "the run's workspace id is never saved");
+    }
+
+    #[test]
     fn load_oldFileWithAnEarlierBackup_isCopiedBesideIt() {
         let dir = TempDir::new("earlier-backup");
         std::fs::write(dir.0.join(BACKUP_FILE), "OLD").unwrap();
@@ -966,6 +990,20 @@ pub(crate) mod tests {
 
         assert_eq!(store.hidden("a1"), Hidden::from([(7, None)]));
         assert_eq!(copies(&folder, "hidden.unreadable-"), ["[11, 12"]);
+    }
+
+    #[test]
+    fn memory_damagedFile_isCopiedAsideBeforeTheNextSaveReplacesIt() {
+        let dir = TempDir::new("votes-damaged");
+        let store = store(&dir, &MemorySecrets::default());
+        let folder = queue::workspace_dir(&dir.0, "a1");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(MEMORY_FILE), r#"{"101":{"vote":10"#).unwrap();
+
+        assert_eq!(store.memory("a1"), VoteMemory::new());
+        store.save_memory("a1", &VoteMemory::new()).unwrap();
+
+        assert_eq!(copies(&folder, "votes.unreadable-"), [r#"{"101":{"vote":10"#]);
     }
 
     #[test]
