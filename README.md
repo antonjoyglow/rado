@@ -54,9 +54,9 @@ Ticket links, more workspaces, teams and the Claude server are in [docs/setup.md
 
 ## What you see
 
-**The counter.** Click it to open the list.
+**The counter** sits on your desktop, always on top: reviews waiting on you left of the bird, your own PRs that need work on the right. Each number's colour follows its count, from blue at 0 to red at 40; `!` means there is no token yet, or a source keeps failing. Click it to open the list.
 
-<p align="center"><img src="docs/screenshots/counter.png" width="70" alt="The counter showing 5, Rado's bird, then 1"></p>
+<p align="center"><img src="docs/screenshots/counter.png" width="640" alt="The counter in five states, from 0 and 0 to 42 and 9, each number coloured by its count (blue when low, green in the middle, red at 40 or more), and an exclamation mark beside the bird when there is no token"></p>
 
 **The list.** One tab per section. A branch that names a ticket gets a ticket chip, and each PR its own chip. Click a row to open every PR in it, or a chip to open one.
 
@@ -66,16 +66,16 @@ Ticket links, more workspaces, teams and the Claude server are in [docs/setup.md
     <th>A GitHub workspace</th>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/workspace-picker.png" width="400" alt="The workspace picker open under the header chip"></td>
-    <td><img src="docs/screenshots/second-workspace.png" width="400" alt="The list for a GitHub workspace, with a PR linked to a Linear ticket"></td>
+    <td valign="top"><img src="docs/screenshots/workspace-picker.png" width="400" alt="The workspace picker open under the header chip"></td>
+    <td valign="top"><img src="docs/screenshots/second-workspace.png" width="400" alt="The list for a GitHub workspace, with a PR linked to a Linear ticket"></td>
   </tr>
   <tr>
     <th>Settings → Workspaces</th>
     <th>Settings → Counter</th>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/settings-workspaces.png" width="400" alt="Settings, Workspaces tab"></td>
-    <td><img src="docs/screenshots/settings-counter.png" width="400" alt="Settings, Counter tab with a live preview"></td>
+    <td valign="top"><img src="docs/screenshots/settings-workspaces.png" width="400" alt="Settings, Workspaces tab"></td>
+    <td valign="top"><img src="docs/screenshots/settings-counter.png" width="400" alt="Settings, Counter tab with a live preview"></td>
   </tr>
 </table>
 
