@@ -308,11 +308,21 @@ impl Workspace {
 /// on every call, so a switch in Rado is followed without restarting this server. Only ids the settings list are
 /// used, so the argument never becomes a path.
 fn workspace(root: &Path, requested: Option<&Value>) -> Result<Workspace, String> {
-    let settings: Value = queue::read_json_file(&settings_path(root))
-        .map_err(|e| {
-            advise(e, "Tell the user to fix it, or put back a good copy, and restart Rado, or to change any setting in Rado if it was running before the file was damaged. A Rado started on the damaged file keeps a copy as settings.unreadable-*.json and saves no settings or tokens until it restarts on a good file.")
-        })?
-        .unwrap_or_default();
+    const REPAIR: &str = "Tell the user to fix it, or put back a good copy, and restart Rado, or to change any setting in Rado if it was running before the file was damaged. A Rado started on the damaged file keeps a copy as settings.unreadable-*.json and saves no settings or tokens until it restarts on a good file.";
+    let path = settings_path(root);
+    let settings: Value = queue::read_json_file(&path).map_err(|e| advise(e, REPAIR))?.unwrap_or_default();
+    // Damaged as Rado judges it (`Store::load`): Rado then runs frozen and never sets the workspaces up.
+    let damage = match &settings {
+        Value::Null => None,
+        Value::Object(file) => file
+            .get("workspaces")
+            .filter(|w| !w.as_array().is_some_and(|entries| entries.iter().any(Value::is_object)))
+            .map(|_| "has no usable workspace under \"workspaces\""),
+        _ => Some("is not a JSON object"),
+    };
+    if let Some(damage) = damage {
+        return Err(format!("{} {damage}. {REPAIR}", path.display()));
+    }
     let active = settings["activeWorkspace"].as_str();
     let all: Vec<Workspace> = (settings["workspaces"].as_array().into_iter().flatten())
         .filter_map(|w| {
@@ -1178,6 +1188,16 @@ mod tests {
         std::fs::write(settings_path(&dir.0), "{").unwrap();
         let text = call_tool(&dir.0, at(1), "list_review_queue", json!({}))["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("settings.json is not valid") && text.contains("and restart Rado"), "{text}");
+    }
+
+    #[test]
+    fn activeWorkspace_settingsRadoCantUse_saysHowToRepairIt_notToStartRado() {
+        for file in [json!({ "workspaces": [7] }), json!({ "workspaces": null, "activeWorkspace": "w1" }), json!([])] {
+            let dir = TempDir::new("unusable-settings");
+            write_json_atomic(&settings_path(&dir.0), &file).unwrap();
+            let text = error_text(&call_tool(&dir.0, at(1), "list_review_queue", json!({ "workspace": "w1" })));
+            assert!(text.contains("settings.json") && text.contains("and restart Rado") && !text.contains("Start Rado once"), "{file}: {text}");
+        }
     }
 
     #[test]

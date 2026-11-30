@@ -8,9 +8,12 @@ use serde_json::Value;
 #[serde(rename_all = "camelCase", default)]
 pub struct Workspace {
     /// Stable across renames; names this workspace's keyring entries and data folder.
+    #[serde(deserialize_with = "lenient")]
     pub id: String,
+    #[serde(deserialize_with = "lenient")]
     pub name: String,
     /// On once a PAT is saved for this workspace.
+    #[serde(deserialize_with = "lenient")]
     pub azure_dev_ops: AdoSource,
     /// On once a GitHub token is saved for this workspace.
     #[serde(deserialize_with = "lenient")]
@@ -22,8 +25,10 @@ pub struct Workspace {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdoSource {
+    #[serde(deserialize_with = "lenient")]
     pub organization: String,
     /// Team reviewers whose PRs count as mine, by name (`TeamAlpha` matches `[contoso]\TeamAlpha`).
+    #[serde(deserialize_with = "lenient")]
     pub teams: Vec<String>,
 }
 
@@ -82,20 +87,11 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + De
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
-/// A malformed entry keeps its id and name, so its secrets and data folder stay reachable.
+/// Each entry that is an object; every field is lenient, so a malformed one keeps its id, name and other sources,
+/// and its secrets and data folder stay reachable.
 pub fn lenient_workspaces<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Workspace>, D::Error> {
     let Value::Array(entries) = Value::deserialize(deserializer)? else { return Ok(Vec::new()) };
-    Ok(entries
-        .into_iter()
-        .filter(Value::is_object)
-        .map(|entry| {
-            serde_json::from_value(entry.clone()).unwrap_or_else(|_| Workspace {
-                id: entry["id"].as_str().unwrap_or_default().into(),
-                name: entry["name"].as_str().unwrap_or_default().into(),
-                ..Workspace::default()
-            })
-        })
-        .collect())
+    Ok(entries.into_iter().filter(Value::is_object).map(|entry| serde_json::from_value(entry).unwrap_or_default()).collect())
 }
 
 impl Workspace {
@@ -376,16 +372,24 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_malformedEntry_keepsItsIdAndName() {
+    fn workspaces_malformedParts_keepTheRestOfTheirEntry() {
         #[derive(Deserialize)]
         struct File {
             #[serde(deserialize_with = "lenient_workspaces")]
             workspaces: Vec<Workspace>,
         }
-        let json = r#"{"workspaces":[{"id":"a1","name":"Acme","azureDevOps":{"teams":7}},7,{"id":"b2","name":"Ok","tracker":"junk"}]}"#;
+        let json = r#"{"workspaces":[
+            {"id":"a1","name":"Acme","azureDevOps":{"organization":null,"teams":["Web"]},"github":{"repos":["acme/web"]}},
+            7,
+            {"id":"b2","name":7,"azureDevOps":{"organization":"acme","teams":"Web"},"tracker":"junk"},
+            {"id":"c3","azureDevOps":7,"tracker":{"kind":"linear","workspace":"acme"}}
+        ]}"#;
         let file: File = serde_json::from_str(json).unwrap();
-        assert_eq!(file.workspaces.iter().map(|w| (w.id.as_str(), w.name.as_str())).collect::<Vec<_>>(), [("a1", "Acme"), ("b2", "Ok")]);
-        assert_eq!(file.workspaces[1].tracker, Tracker::None);
+        let [a, b, c] = &file.workspaces[..] else { panic!("{:?}", file.workspaces) };
+        assert_eq!((a.id.as_str(), a.name.as_str(), &a.azure_dev_ops.teams, &a.github.repos), ("a1", "Acme", &vec!["Web".to_string()], &vec!["acme/web".to_string()]));
+        assert_eq!((b.id.as_str(), b.name.as_str(), b.azure_dev_ops.organization.as_str(), b.azure_dev_ops.teams.len()), ("b2", "", "acme", 0));
+        assert_eq!(b.tracker, Tracker::None);
+        assert_eq!((c.id.as_str(), &c.tracker), ("c3", &Tracker::Linear { workspace: "acme".into(), keys: vec![] }));
     }
 
     #[test]
