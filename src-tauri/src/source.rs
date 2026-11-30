@@ -131,7 +131,8 @@ pub struct SourcePoll {
     pub warning: Option<String>,
     /// Reviews waiting on me may be missing, so the queue names the source as missing.
     pub queue_partial: bool,
-    /// Every open PR the source fetched, listed or not (one whose mention I answered isn't): a hidden one stays hidden.
+    /// The open PRs fetched but not in `urls`, such as a GitHub one whose mention I answered: a hidden one stays hidden.
+    /// Azure DevOps lists every PR it fetches in `urls`.
     pub open: HashSet<i64>,
     /// A search came back capped without making the queue partial: a hidden PR it left out may still be open.
     pub capped: bool,

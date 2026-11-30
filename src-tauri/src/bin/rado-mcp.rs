@@ -178,7 +178,7 @@ fn tools() -> Value {
                 "properties": {
                     "prId": { "type": "integer", "description": "The prId from list_review_queue." },
                     "commit": { "type": "string", "description": "The sourceCommit the draft reviewed." },
-                    "mentionAt": mention_at_argument("For a reply: the mention.at list_review_queue showed for the PR."),
+                    "mentionAt": { "type": "string", "description": "For a reply: the mention.at list_review_queue showed for the PR." },
                     "draftUrl": {
                         "type": "string",
                         "description": "An http:// or https:// link where the user can read the draft: its summary, risks and \
@@ -194,8 +194,8 @@ fn tools() -> Value {
         },
         {
             "name": "list_drafted",
-            "description": "The queued PRs that list_review_queue leaves out because a draft review was marked at their \
-                current sourceCommit, in the same shape and order. Use it to find the prId and commit to pass to \
+            "description": "The queued PRs that list_review_queue leaves out because a draft review, or a reply to the \
+                listed mention, was marked at their current sourceCommit, in the same shape and order. Use it to find the prId and commit to pass to \
                 unmark_drafted, and for a PR with mention, its mention.at as mentionAt. A mark on a PR that is no longer queued, or is queued at another commit, isn't shown: \
                 to undo it, pass the prId and commit you marked. Unlike list_review_queue it answers from an old queue too; refreshedMinutesAgo says \
                 how old.",
@@ -218,7 +218,7 @@ fn tools() -> Value {
                 "properties": {
                     "prId": { "type": "integer", "description": "The prId from list_drafted." },
                     "commit": { "type": "string", "description": "The sourceCommit from list_drafted." },
-                    "mentionAt": mention_at_argument("For a reply: the mention.at list_drafted shows for the PR."),
+                    "mentionAt": { "type": "string", "description": "For a reply: the mention.at list_drafted shows for the PR." },
                     "workspace": workspace_argument(),
                 },
                 "required": ["prId", "commit"],
@@ -227,10 +227,6 @@ fn tools() -> Value {
             "annotations": { "title": "Unmark PR drafted", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
         },
     ])
-}
-
-fn mention_at_argument(description: &str) -> Value {
-    json!({ "type": "string", "description": description })
 }
 
 fn workspace_argument() -> Value {
@@ -1058,6 +1054,9 @@ mod tests {
         assert_eq!(listed(&dir, "list_review_queue"), 0, "answered, and reviewed at c1");
 
         queue_mentioned(&dir, Some(-10));
+        for wrong in [json!({ "prId": 1, "commit": "c1", "mentionAt": at(-5) }), json!({ "prId": 1, "commit": "c0", "mentionAt": at(-10) })] {
+            assert!(error_text(&call_tool(&dir.0, at(1), "unmark_drafted", wrong)).contains("has no reply mark"));
+        }
         let unmarked = call_tool(&dir.0, at(1), "unmark_drafted", json!({ "prId": 1, "commit": "c1", "mentionAt": at(-10) }));
         assert_eq!(unmarked.get("isError"), None, "{unmarked}");
         assert_eq!(listed(&dir, "list_review_queue"), 1);
