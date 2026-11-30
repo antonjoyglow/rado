@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 
-use crate::queue::{AZURE_DEV_OPS, Branch, GITHUB, QUEUE_SCHEMA, Queue, QueuedPr};
+use crate::queue::{AZURE_DEV_OPS, Branch, GITHUB, QUEUE_SCHEMA, Queue, QueuedMention, QueuedPr};
 use crate::score::{Provider, ReviewItem, ReviewState, Tier};
 use crate::source::QueueRef;
 
@@ -26,11 +26,12 @@ pub fn source_name(provider: Provider) -> &'static str {
     }
 }
 
-/// The reviews waiting on me, grouped by branch in rank order, with what an agent needs to call the provider.
-/// Leaves out hidden PRs, my own PRs, PRs I approved or am waiting on, and PRs of a source that wasn't fresh.
+/// The reviews and mentions waiting on me, grouped by branch in rank order, with what an agent needs to call the
+/// provider. Leaves out hidden PRs, PRs of a source that wasn't fresh, and, unless a mention waits on me, my own PRs and
+/// PRs I approved or am waiting on.
 pub fn queue(items: &[ReviewItem], sources: &Sources, urls: &HashMap<i64, String>, ctx: &Context) -> Queue {
     let mut branches: Vec<Branch> = Vec::new();
-    for item in items.iter().filter(|i| i.state.is_actionable() && !i.hidden) {
+    for item in items.iter().filter(|i| (i.state.is_actionable() || (i.mention.is_some() && i.actionable)) && !i.hidden) {
         let Some(r) = sources.refs.get(&item.provider).and_then(|refs| refs.get(&item.id)) else { continue };
         let provider = source_name(item.provider);
         let re_review = item.state == ReviewState::ReReview;
@@ -55,6 +56,7 @@ pub fn queue(items: &[ReviewItem], sources: &Sources, urls: &HashMap<i64, String
             // A vote dismissed without a push leaves nothing new to diff against, so the whole PR is the review.
             last_voted_commit: r.last_voted.clone().filter(|v| re_review && Some(v) != r.source_commit.as_ref()),
             source_commit: r.source_commit.clone(),
+            mention: item.mention.as_ref().map(|m| QueuedMention { by: m.by.clone(), at: m.at }),
         };
         // The same branch name on two providers is two changes, and on GitHub under two owners too (`patch-1`).
         let same_change = |first: &QueuedPr| first.provider == provider && (provider == AZURE_DEV_OPS || first.project == entry.project);
@@ -81,6 +83,7 @@ fn state_name(state: ReviewState) -> &'static str {
         ReviewState::Approved => "approved",
         ReviewState::Mine => "mine",
         ReviewState::Stale => "stale",
+        ReviewState::Mentioned => "mentioned",
     }
 }
 
@@ -125,6 +128,7 @@ mod tests {
             approvals: 0,
             objections: 0,
             comments: None,
+            mention: None,
             actionable: state.is_actionable(),
         }
     }
@@ -236,6 +240,26 @@ mod tests {
         assert_eq!((first.project.as_str(), first.repo_id.as_str(), first.url.as_str()), ("Contoso", "repo-1", "https://pr/1"));
         assert_eq!(first.source_commit.as_deref(), Some("c1"));
         assert_eq!((q.organization.as_str(), q.poll_minutes, q.refreshed), ("org", 3, now()));
+    }
+
+    #[test]
+    fn queue_pendingMention_isQueuedWithWhoAndWhen_evenOnAnApprovedOrOwnPr() {
+        let mention = Some(crate::score::Mention { by: "ann".into(), at: now() });
+        let mentioned = |id, state| ReviewItem { mention: mention.clone(), actionable: true, ..on_github(id, &format!("b{id}"), state) };
+        let items = vec![
+            mentioned(1, ReviewState::Mentioned),
+            mentioned(2, ReviewState::Approved),
+            mentioned(3, ReviewState::Mine),
+            ReviewItem { hidden: true, ..mentioned(4, ReviewState::Mentioned) },
+            on_github(5, "b5", ReviewState::Approved),
+        ];
+        let refs = (1..=5).map(|id| (id, github_ref(false))).collect();
+
+        let q = queue(&items, &sources(None, Some(refs)), &HashMap::new(), &ctx());
+
+        let queued: Vec<(i64, &str)> = q.branches.iter().flat_map(|b| &b.prs).map(|p| (p.pr_id, p.state.as_str())).collect();
+        assert_eq!(queued, [(1, "mentioned"), (2, "approved"), (3, "mine")]);
+        assert_eq!(q.branches[0].prs[0].mention, Some(QueuedMention { by: "ann".into(), at: now() }));
     }
 
     #[test]

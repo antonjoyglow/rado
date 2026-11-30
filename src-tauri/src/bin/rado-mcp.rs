@@ -134,9 +134,12 @@ fn tools() -> Value {
     json!([
         {
             "name": "list_review_queue",
-            "description": "The pull requests waiting on the user's review, from Rado, best-ranked first, on Azure DevOps \
+            "description": "The pull requests waiting on the user's review or reply, from Rado, best-ranked first, on Azure DevOps \
                 and GitHub. PRs are grouped by source branch: one branch is one change, even across repos. Hidden PRs, the \
-                user's own PRs and PRs already drafted at their current source commit (list_drafted shows those) are left out. Each PR has a provider: \
+                user's own PRs unless mentioned, and PRs already drafted at their current source commit (list_drafted shows \
+                those) are left out. A PR with mention (by, at) is one where someone mentioned the user after the user's \
+                latest comment, whatever its state (mentioned: the user is not a reviewer): draft a reply to that comment for \
+                the user to read and post, and never post it. Each PR has a provider: \
                 for azureDevOps, project, repo, repoId and prId are what the Azure DevOps MCP tools take; for gitHub, project \
                 is the owner, repo the repository name and number the PR number. sourceCommit is the head commit to review. \
                 agentAuthored (GitHub only; always false on Azure DevOps) is true for a PR opened by a bot account or \

@@ -179,7 +179,7 @@ async fn fetch_threads(
     let requests: Vec<_> = ado::needing_threads(prs, me, settled)
         .into_iter()
         .map(|pr| async move {
-            let stats = client.threads(&pr.repository.project.id, &pr.repository.id, pr.pull_request_id).await;
+            let stats = client.threads(&pr.repository.project.id, &pr.repository.id, pr.pull_request_id, me.id).await;
             (pr.pull_request_id, stats)
         })
         .collect();

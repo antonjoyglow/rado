@@ -6,6 +6,7 @@ const item = (over: Partial<ReviewItem>): ReviewItem => ({
   key: "pr:1", id: 1, provider: "ado", number: 1, title: "t", repo: "r", branch: "feature/x", members: [], newestAgeHours: 1, ticket: null, author: "a", target: "dev", releaseTarget: false, ageHours: 1,
   createdAt: "2026-11-04T11:00:00Z", updatedAt: null,
   required: false, viaGroup: false, draft: false, state: "needsReview", score: 50, tier: "normal", hidden: false, approvals: 0, objections: 0, comments: null,
+  mention: null,
   actionable: over.state === undefined || over.state === "needsReview" || over.state === "reReview",
   ...over,
 });
@@ -35,6 +36,12 @@ describe("nextReview", () => {
 
   it("noReviewWaiting_isNull", () => {
     expect(nextReview(rows.filter((r) => !["first", "second"].includes(r.key)), new Map())).toBeNull();
+  });
+
+  it("rowsWaitingOnlyForAReplyToAMention_areNeverNext", () => {
+    const mention = { by: "ann", at: "2026-11-04T10:00:00Z" };
+    const replies = [item({ key: "asked", state: "approved", mention, actionable: true }), item({ key: "pinged", state: "mentioned", mention, actionable: true })];
+    expect(nextReview(replies, new Map())).toBeNull();
   });
 });
 
@@ -147,6 +154,12 @@ describe("draftMarker", () => {
 
 describe("rowFacts", () => {
   it("singlePr_isJustTheAuthor", () => expect(rowFacts(item({ members: [member({})] }))).toEqual([{ text: "a" }]));
+
+  it("pendingMention_namesWhoAfterTheAuthor", () =>
+    expect(rowFacts(item({ mention: { by: "ann", at: "2026-11-04T10:00:00Z" } }))).toEqual([
+      { text: "a" },
+      { text: "@ ann", kind: "tag", title: "ann mentioned you; you haven't commented since" },
+    ]));
 
   it("aggregate_splitsCountBranchAndAuthorIntoSeparatePhrases", () =>
     expect(rowFacts(item({ members: [member({}), member({ id: 2 })] }))).toEqual([

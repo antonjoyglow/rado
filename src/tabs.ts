@@ -6,6 +6,7 @@ export type SectionKey = ReviewState | "hidden";
 export const SECTIONS: readonly { key: SectionKey; label: string; title: string }[] = [
   { key: "needsReview", label: "Review", title: "Needs your review" },
   { key: "reReview", label: "Re-review", title: "New pushes since your vote" },
+  { key: "mentioned", label: "Mentions", title: "Mentioned, and you haven't commented since" },
   { key: "mine", label: "Mine", title: "Your PRs" },
   { key: "waitingOnAuthor", label: "Author", title: "Waiting on author" },
   { key: "approved", label: "Approved", title: "Approved by you or your team" },
@@ -21,7 +22,12 @@ export const SETTINGS_TABS: readonly { key: SettingsTab; label: string }[] = [
   { key: "counter", label: "Counter" },
 ];
 
-export const inSection = (item: ReviewItem, key: SectionKey) => (key === "hidden" ? item.hidden : !item.hidden && item.state === key);
+/** A row with a pending mention is in Mentions as well as in its own state's tab. */
+export const inSection = (item: ReviewItem, key: SectionKey) => {
+  if (key === "hidden") return item.hidden;
+  if (key === "mentioned") return !item.hidden && item.mention !== null;
+  return !item.hidden && item.state === key;
+};
 
 /** No PR asks for your review: every row, if any, is one of yours. */
 export const noReviews = (items: ReviewItem[]) => items.every((i) => i.state === "mine");

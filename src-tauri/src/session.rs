@@ -23,7 +23,7 @@ struct WorkspaceState {
     urls: HashMap<i64, String>,
     /// Each listed PR's head commit, which a draft mark must match.
     commits: HashMap<i64, String>,
-    /// Each listed PR's head commit when its threads last loaded: an approved or hidden Azure DevOps PR is settled there.
+    /// Each listed PR's head commit when its threads last loaded: a hidden Azure DevOps PR is settled there.
     threads_at: HashMap<i64, String>,
     /// The listed PRs an agent drafted at their head commit, with the draft's link; read at each poll.
     agent_drafts: HashMap<i64, Option<String>>,
@@ -172,8 +172,9 @@ pub struct Ticket {
     pub generation: u64,
     pub pat: Result<Option<String>, String>,
     pub github_token: Result<Option<String>, String>,
-    /// Approved or hidden Azure DevOps PRs whose threads are already known, by the head commit they were seen at:
-    /// their threads only matter for the row's comment count and activity, so they load again after a push.
+    /// Hidden Azure DevOps PRs whose threads are already known, by the head commit they were seen at: their threads
+    /// only matter for the row's comment count and activity, so they load again after a push. An approved PR's threads
+    /// load every poll, since a mention there waits on me.
     pub settled: HashMap<i64, String>,
     /// Sources waiting out a backoff: not asked this poll.
     pub held: HashSet<Provider>,
@@ -364,7 +365,7 @@ impl Session {
             .ws
             .items
             .iter()
-            .filter(|i| i.provider == Provider::Ado && (i.hidden || i.state == score::ReviewState::Approved) && i.comments.is_some())
+            .filter(|i| i.provider == Provider::Ado && i.hidden && i.comments.is_some())
             .filter_map(|i| Some((i.id, self.ws.threads_at.get(&i.id)?.clone())))
             .collect();
         // The slack lets the poll that wakes for a next try make it even if the clock moved back a little; a rate
@@ -1311,18 +1312,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn beginPoll_settlesApprovedAndHiddenAdoPrsWithKnownThreads_andTheirRowsKeepThem() {
+    fn file_mentionOnMyApprovedAdoPr_isAnnouncedOnceAndQueued_untilIReply() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("mention");
+        let polled = |mention: Option<score::Mention>| {
+            let Poll::Fresh(mut fetched) = ado(vec![ado_pr(1, "b1", Some(10))]) else { unreachable!() };
+            fetched.threads = HashMap::from([(1, score::PrThreads { comments: score::CommentStats::default(), last_activity: None, mention })]);
+            Poll::Fresh(fetched)
+        };
+        let ann = score::Mention { by: "Ann".into(), at: Utc::now() - chrono::Duration::hours(1) };
+        let queued = |applied: &Applied| -> Vec<(i64, Option<String>)> {
+            applied.queue.as_ref().expect("a queue").branches.iter().flat_map(|b| &b.prs).map(|p| (p.pr_id, p.mention.as_ref().map(|m| m.by.clone()))).collect()
+        };
+        file(&mut s, polled(None), Poll::Off);
+
+        let mentioned = file(&mut s, polled(Some(ann.clone())), Poll::Off);
+        assert_eq!(mentioned.outcome.fresh.iter().map(|i| i.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(queued(&mentioned), [(1, Some("Ann".to_string()))]);
+        assert_eq!((s.status().counts.reviews, s.status().items[0].summary.mention.clone()), (1, Some(ann.clone())));
+        assert!(file(&mut s, polled(Some(ann)), Poll::Off).outcome.fresh.is_empty(), "announced once");
+
+        let replied = file(&mut s, polled(None), Poll::Off);
+        assert!(queued(&replied).is_empty());
+        assert_eq!((s.status().counts.reviews, s.status().items[0].summary.mention.clone()), (0, None));
+    }
+
+    #[test]
+    fn beginPoll_settlesOnlyHiddenAdoPrsWithKnownThreads_andTheirRowsKeepThem() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("settled");
-        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None };
-        // 1 approved, 2 waiting on me, 3 hidden, 4 approved with threads that failed to load.
+        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None, mention: None };
+        // 1 approved (its threads load every poll, for a mention), 2 waiting on me, 3 hidden, 4 hidden with threads that failed to load.
         let prs = vec![ado_pr(1, "b1", Some(10)), ado_pr(2, "b2", Some(0)), ado_pr(3, "b3", Some(0)), ado_pr(4, "b4", Some(10))];
         let Poll::Fresh(mut fetched) = ado(prs) else { unreachable!() };
-        fetched.threads = HashMap::from([(1, known), (2, known), (3, known)]);
-        s.ws.hidden.insert(3);
+        fetched.threads = HashMap::from([(1, known.clone()), (2, known.clone()), (3, known.clone())]);
+        s.ws.hidden.extend([3, 4]);
         file(&mut s, Poll::Fresh(fetched), Poll::Off);
 
         let ticket = s.begin_poll(Utc::now()).expect("a ticket");
-        assert_eq!(ticket.settled, HashMap::from([(1, "sha1".to_string()), (3, "sha1".to_string())]));
+        assert_eq!(ticket.settled, HashMap::from([(3, "sha1".to_string())]));
 
         let prs = vec![ado_pr(1, "b1", Some(10)), ado_pr(2, "b2", Some(0)), ado_pr(3, "b3", Some(0)), ado_pr(4, "b4", Some(10))];
         file(&mut s, ado(prs), Poll::Off);
@@ -1333,10 +1359,10 @@ pub(crate) mod tests {
     #[test]
     fn beginPoll_pushedWhileItsThreadsFailed_settlesAtTheCommitWhoseThreadsLoaded() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("settled-push");
-        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None };
+        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None, mention: None };
         s.ws.hidden.insert(1);
         let Poll::Fresh(mut fetched) = ado(vec![ado_pr(1, "b1", Some(0))]) else { unreachable!() };
-        fetched.threads = HashMap::from([(1, known)]);
+        fetched.threads = HashMap::from([(1, known.clone())]);
         file(&mut s, Poll::Fresh(fetched), Poll::Off);
 
         // Pushed, and the threads request for the new head fails: the old comments stay, but not as the new head's.

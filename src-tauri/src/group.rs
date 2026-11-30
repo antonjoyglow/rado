@@ -185,6 +185,7 @@ pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, Stri
                 approvals: mine.iter().map(|m| m.approvals).sum(),
                 objections: mine.iter().map(|m| m.objections).sum(),
                 comments,
+                mention: mine.iter().filter(|m| !m.hidden).filter_map(|m| m.mention.clone()).max_by_key(|m| m.at),
                 actionable: mine.iter().any(|m| m.actionable && !m.hidden),
                 ..lead.clone()
             };
@@ -294,6 +295,7 @@ mod tests {
             approvals: 1,
             objections: 0,
             comments: None,
+            mention: None,
             actionable: true,
         }
     }
@@ -373,6 +375,16 @@ mod tests {
 
         let all_hidden = group(&[hidden_review], &[], &HashMap::new(), &Tracker::None);
         assert!(all_hidden[0].summary.hidden && !all_hidden[0].summary.actionable, "the list's next review relies on this");
+    }
+
+    #[test]
+    fn group_rowMention_isTheLatestOfItsVisiblePrs() {
+        let mention = |by: &str, hour: i64| Some(crate::score::Mention { by: by.into(), at: at(hour) });
+        let older = ReviewItem { mention: mention("ann", -3), ..item(1, "Api", "feature/x", 60) };
+        let newer_hidden = ReviewItem { mention: mention("bob", -1), hidden: true, ..item(2, "Web", "feature/x", 50) };
+        let rows = group(&[older, newer_hidden.clone()], &[], &HashMap::new(), &Tracker::None);
+        assert_eq!(rows[0].summary.mention.as_ref().map(|m| m.by.as_str()), Some("ann"));
+        assert_eq!(group(&[newer_hidden], &[], &HashMap::new(), &Tracker::None)[0].summary.mention, None);
     }
 
     #[test]

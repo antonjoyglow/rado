@@ -38,7 +38,7 @@ pub fn workspace_dir(root: &Path, id: &str) -> PathBuf {
     root.join("workspaces").join(id)
 }
 
-/// The PRs waiting on my review at the last successful poll: not hidden, and not my own.
+/// The PRs waiting on my review or my reply to a mention at the last successful poll; not hidden.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Queue {
@@ -87,7 +87,8 @@ pub struct QueuedPr {
     pub title: String,
     pub author: String,
     pub target: String,
-    /// `needsReview`, or `reReview` when there are new pushes since my vote.
+    /// `needsReview`, or `reReview` when there are new pushes since my vote. With a `mention`, also `mentioned` (a PR
+    /// I'm not on), `approved`, `waitingOnAuthor` or `mine`.
     pub state: String,
     pub tier: String,
     pub score: i32,
@@ -97,6 +98,16 @@ pub struct QueuedPr {
     pub source_commit: Option<String>,
     /// The source commit when I last voted; set for a re-review, so only the changes since then need a look.
     pub last_voted_commit: Option<String>,
+    /// Someone mentioned me after my latest comment on the PR: a reply waits on me.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention: Option<QueuedMention>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedMention {
+    /// Their GitHub login, or Azure DevOps display name.
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 pub const AZURE_DEV_OPS: &str = "azureDevOps";
@@ -263,6 +274,7 @@ pub(crate) mod tests {
             required: false,
             source_commit: Some(commit.into()),
             last_voted_commit: None,
+            mention: None,
         }
     }
 

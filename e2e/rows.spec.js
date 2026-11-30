@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { open, calls, setFail, clearFail, settle } from "./harness.js";
+import { open, calls, setFail, clearFail, settle, emit } from "./harness.js";
 import { snapshot, item, member, workspace } from "./fixtures.js";
 
 test("the list renders a row with its title and the tab count", async ({ page }) => {
@@ -197,4 +197,19 @@ test.describe("status line errors", () => {
     });
     await expect(page.locator(".status .failed")).toHaveText("");
   });
+});
+
+test("a mentioned row shows in Mentions beside its own tab, and leaves Mentions once you reply", async ({ page }) => {
+  const mention = { by: "ann", at: new Date().toISOString() };
+  const approved = (extra) => item({ id: 41, title: "Approved but asked", state: "approved", members: [member({ id: 41, title: "Approved but asked", state: "approved" })], ...extra });
+  await open(page, snapshot({ items: [approved({ mention }), item({ id: 42, title: "Plain review" })] }));
+  await page.locator("#tab-mentioned").click();
+  await expect(page.locator("#tab-mentioned .n")).toHaveText("1");
+  await expect(page.locator(".row .title")).toHaveText(["Approved but asked"]);
+  await expect(page.locator(".row .fact-tag", { hasText: "@ ann" })).toHaveAttribute("title", "ann mentioned you; you haven't commented since");
+  await expect(page.locator("#tab-approved .n")).toHaveText("1");
+
+  await emit(page, "snapshot", snapshot({ items: [approved({ actionable: false }), item({ id: 42, title: "Plain review" })] }));
+  await expect(page.locator("#tab-mentioned .n")).toHaveText("0");
+  await expect(page.locator(".row")).toHaveCount(0);
 });
