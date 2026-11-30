@@ -38,7 +38,7 @@ The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answer
 
 **The list page**, top to bottom:
 
-1. The workspace name, "updated HH:MM" (Rado's last refresh), **Refresh** (Rado polls now) and **Exit**.
+1. The workspace name, "updated HH:MM" (Rado's last refresh), **Refresh** (Rado polls now, unless it started a poll in the last 30 seconds) and **Exit**.
 2. Banners: an action's progress ("Sending to Rado…") and then its outcome for 10 s, "Offline, list from HH:MM" once Rado stops answering, or "`<Rado's error>` · list from HH:MM" when it answers with an error (the last list stays either way), and Rado's source error.
 3. The bubble: how many reviews wait on me, with a mood line. Green at 0 ("All clear!" when nothing waits at all), blue at 1–3, orange at 4–27, red from 28 ("Review avalanche!" from 40, where the laptop's counter turns full red). The bands are in `core/src/model.rs`.
 4. Chips: *N urgent* (red), *N new* (teal), *N yours* (amber).
