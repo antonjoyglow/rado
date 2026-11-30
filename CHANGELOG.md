@@ -2,6 +2,29 @@
 
 All notable changes to Rado. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/). Each section is generated from the `feat` and `fix` pull request titles of its release (`npm run release`), then edited by hand; it becomes that version's GitHub release notes.
 
+## [0.13.0] - 2026-11-30
+
+### Features
+
+- list: a Mentions tab for PRs where someone mentioned you and you haven't replied (#213)
+- ink: open, hide or refresh an item from the PocketBook (#211)
+
+### Upgrading
+
+- Agents: update your agent prompt from [docs/mcp.md](docs/mcp.md). Mentions now reach the review queue, and `mark_drafted` refuses a reply to a mention unless it passes `mentionAt`, the `mention.at` the agent listed (#213, #220).
+- Ticket chips: a tracker with no team keys no longer shows chips. Add your Jira or Linear team keys in Settings to get them back (#212).
+
+### Fixes
+
+- list: GitHub PRs from different owners no longer share a row (#218)
+- data: hand-edited or damaged data files lose less, and rado-mcp's advice matches Rado's (#214)
+- workspaces: ticket chips need team keys, so branches like fix/HTTP-2-push no longer get chips (#212)
+- data: a failed save shows in the status line, and polls stop rewriting unchanged votes (#210)
+- list: PRs from main, dev, patch-1 and other shared branch names no longer merge into one row (#209)
+- data: a power cut no longer leaves an empty settings.json or data file (#208)
+- ink: a silent client on the Wi-Fi can no longer keep the PocketBook from getting the list (#207)
+- scripts: install-release.cmd takes the latest release on Enter (#202)
+
 ## [0.12.0] - 2026-11-25
 
 ### Features
