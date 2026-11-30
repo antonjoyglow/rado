@@ -90,9 +90,9 @@ impl Backoff {
     }
 }
 
-/// A failed save for the status line; `error` names the file.
 const DEVICE_REFRESH_GAP: chrono::Duration = chrono::Duration::seconds(30);
 
+/// A failed save for the status line; `error` names the file.
 fn not_saved(error: &str) -> String {
     format!("Couldn't save {error}")
 }

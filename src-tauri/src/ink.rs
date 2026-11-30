@@ -120,21 +120,23 @@ pub fn list(session: &Session) -> List {
         workspace: session.settings().active().map(|w| w.name.clone()).unwrap_or_default(),
         counts: status.counts,
         last_refreshed: status.last_refreshed,
-        error: status.error.as_deref().map(|e| without_links(&without_paths(e, &session.data_dir().display().to_string()))),
+        error: status.error.as_deref().map(|e| without_links(&without_paths(e, session.data_dir()))),
         rows: rows.into_iter().map(Row::from).collect(),
     }
 }
 
-/// A file error names its path in Rado's data folder, under the user's profile: the device gets the file name only.
+/// A file error names its path in Rado's data folder, under the user's profile: the device gets the last name only.
 /// The folders below the data folder have no spaces, so a path ends at a space or the `:` before the error.
-fn without_paths(text: &str, data_dir: &str) -> String {
+fn without_paths(text: &str, data_dir: &std::path::Path) -> String {
+    let (dir, dir_name) = (data_dir.display().to_string(), data_dir.file_name().unwrap_or_default().to_string_lossy());
     let mut out = String::new();
     let mut rest = text;
-    while let Some(at) = rest.find(data_dir).filter(|_| !data_dir.is_empty()) {
+    while let Some(at) = rest.find(&dir).filter(|_| !dir.is_empty()) {
         out.push_str(&rest[..at]);
-        let tail = &rest[at + data_dir.len()..];
+        let tail = &rest[at + dir.len()..];
         let end = tail.find([' ', ':']).unwrap_or(tail.len());
-        out.push_str(tail[..end].rsplit(['\\', '/']).next().unwrap_or_default());
+        let name = tail[..end].rsplit(['\\', '/']).next().unwrap_or_default();
+        out.push_str(if name.is_empty() { &dir_name } else { name });
         rest = &tail[end..];
     }
     out + rest
@@ -778,7 +780,8 @@ mod tests {
         assert!(rado.read(|s| s.status().error.unwrap().contains(&dir)), "the list window keeps the path");
 
         let error = get_list(&rado)["error"].as_str().unwrap().to_string();
-        assert!(error.starts_with("Couldn't save votes.json: ") && error.ends_with(" · Couldn't save : denied"), "{error}");
+        let dir_name = rado._dir.0.file_name().unwrap().to_string_lossy().to_string();
+        assert!(error.starts_with("Couldn't save votes.json: ") && error.ends_with(&format!(" · Couldn't save {dir_name}: denied")), "{error}");
         for leak in [dir.as_str(), "\\", "/", "workspaces"] {
             assert!(!error.contains(leak), "{leak} in {error}");
         }

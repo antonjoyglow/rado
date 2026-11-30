@@ -777,16 +777,16 @@ mod tests {
 
     type Job = Box<dyn FnOnce() + Send>;
 
-    /// Opens through `open_within` with a 50 ms wait, handing the job to `run`; returns the answer and how many times
-    /// the links opened by the time `run`'s thread is done.
-    fn open_via(run: impl FnOnce(Job) -> Option<std::thread::JoinHandle<()>>) -> (Result<(), String>, usize) {
+    /// Opens through `open_within` with a 50 ms wait, handing the job to `run`, which may hand it back to be run once
+    /// the answer is in; returns the answer and how many times the links opened.
+    fn open_via(run: impl FnOnce(Job) -> Option<Job>) -> (Result<(), String>, usize) {
         let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = opens.clone();
-        let mut thread = None;
+        let mut late = None;
         let answer = open_within(
             Duration::from_millis(50),
             |job| {
-                thread = run(job);
+                late = run(job);
                 Ok(())
             },
             move || {
@@ -794,36 +794,41 @@ mod tests {
                 Ok(())
             },
         );
-        if let Some(t) = thread {
-            t.join().unwrap();
+        if let Some(job) = late {
+            job();
         }
         (answer, opens.load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    const COULDNT_OPEN: &str = "Couldn't open the link on the laptop";
+
     #[test]
     fn openWithin_jobRunsInTime_opens() {
-        assert_eq!(open_via(|job| Some(std::thread::spawn(job))), (Ok(()), 1));
+        let at_once = |job: Job| {
+            job();
+            None
+        };
+        assert_eq!(open_via(at_once), (Ok(()), 1));
     }
 
     #[test]
     fn openWithin_jobStartsAfterTheWait_answersCouldntOpen_andNeverOpens() {
-        let late = |job: Job| {
-            Some(std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                job();
-            }))
-        };
-        assert_eq!(open_via(late), (Err("Couldn't open the link on the laptop".into()), 0));
+        assert_eq!(open_via(Some), (Err(COULDNT_OPEN.into()), 0));
+    }
+
+    #[test]
+    fn openWithin_jobDropped_answersCouldntOpen() {
+        assert_eq!(open_via(|_| None), (Err(COULDNT_OPEN.into()), 0));
     }
 
     #[test]
     fn openWithin_jobStartedButSlow_isNotReportedAsFailed() {
-        let (started, wait) = std::sync::mpsc::channel();
+        let (started, opening) = std::sync::mpsc::channel();
         let answer = open_within(
             Duration::from_millis(50),
             |job| {
                 std::thread::spawn(job);
-                Ok(())
+                opening.recv().map_err(|e| e.to_string())
             },
             move || {
                 started.send(()).unwrap();
@@ -831,16 +836,7 @@ mod tests {
                 Ok(())
             },
         );
-        wait.recv().unwrap();
         assert_eq!(answer, Ok(()));
-    }
-
-    #[test]
-    fn openWithin_jobDropped_answersCouldntOpen() {
-        assert_eq!(open_via(|job| {
-            drop(job);
-            None
-        }), (Err("Couldn't open the link on the laptop".into()), 0));
     }
 
     #[test]
