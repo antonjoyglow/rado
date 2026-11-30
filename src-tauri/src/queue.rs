@@ -154,14 +154,7 @@ fn branches_where(queue: &Queue, keep: impl Fn(&QueuedPr) -> bool) -> Vec<Branch
 }
 
 fn is_drafted(pr: &QueuedPr, drafts: &Drafts) -> bool {
-    let wanted = pr.source_commit.as_ref().map(|c| draft_mark(c, pr.mention.as_ref().map(|m| m.at)));
-    wanted.is_some_and(|wanted| drafts.get(&pr.pr_id).is_some_and(|recorded| covers(recorded, &wanted)))
-}
-
-/// Whether a recorded mark covers the one wanted: the same, or, for a PR with no mention now, any draft at its commit
-/// (one made while a mention waited, since answered, covers the review too).
-fn covers(recorded: &str, wanted: &str) -> bool {
-    recorded == wanted || (!wanted.contains(MENTION_MARK) && marks_commit(recorded, wanted))
+    pr.source_commit.as_ref().is_some_and(|c| drafts.get(&pr.pr_id) == Some(&draft_mark(c, pr.mention.as_ref().map(|m| m.at))))
 }
 
 /// What a draft is recorded under: the commit, and for a PR with a mention also the mention's time, so a later
@@ -220,14 +213,15 @@ pub fn prune_links(links: &mut DraftLinks, drafts: &Drafts) {
     links.retain(|id, link| drafts.get(id) == Some(&link.commit));
 }
 
-/// The PRs drafted at the mark `marks` gives them (`draft_mark`), with the draft's link when it has a valid one.
+/// The PRs drafted at the mark `marks` gives them (`draft_mark`), with the draft's link when it has a valid one. A
+/// reply drafted while a mention waited is no longer shown once it is answered.
 pub fn agent_drafts(marks: &HashMap<i64, String>, drafts: &Drafts, links: &DraftLinks) -> HashMap<i64, Option<String>> {
     marks
         .iter()
-        .filter_map(|(id, wanted)| {
-            let recorded = drafts.get(id).filter(|recorded| covers(recorded, wanted))?;
-            let url = links.get(id).filter(|l| &l.commit == recorded && is_draft_url(&l.url)).map(|l| l.url.clone());
-            Some((*id, url))
+        .filter(|(id, mark)| drafts.get(*id) == Some(*mark))
+        .map(|(id, mark)| {
+            let url = links.get(id).filter(|l| &l.commit == mark && is_draft_url(&l.url)).map(|l| l.url.clone());
+            (*id, url)
         })
         .collect()
 }
@@ -387,10 +381,11 @@ pub(crate) mod tests {
         assert_eq!(pending(&q("2026-11-10T08:30:00Z"), &replied_to_first).len(), 1, "a later mention");
         assert_eq!(pending(&q("2026-11-10T08:00:00Z"), &Drafts::from([(1, "c1".to_string())])).len(), 1, "a review drafted before the mention");
         let answered = queue(vec![branch("a", vec![pr(1, "c1")])]);
-        assert!(pending(&answered, &replied_to_first).is_empty(), "once answered, the draft still covers the commit");
+        assert_eq!(pending(&answered, &replied_to_first).len(), 1, "a reply's draft isn't the review's");
         let links = DraftLinks::from([(1, link(&replied_to_first[&1], "https://example.com/d"))]);
-        let marks = HashMap::from([(1, "c1".to_string())]);
+        let marks = HashMap::from([(1, replied_to_first[&1].clone())]);
         assert_eq!(agent_drafts(&marks, &replied_to_first, &links), HashMap::from([(1, Some("https://example.com/d".to_string()))]));
+        assert!(agent_drafts(&HashMap::from([(1, "c1".to_string())]), &replied_to_first, &links).is_empty());
     }
 
     #[test]

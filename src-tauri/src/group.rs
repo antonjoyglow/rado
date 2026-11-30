@@ -164,10 +164,16 @@ pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, Stri
         .into_iter()
         .map(|(provider, branch, mut mine)| {
             // The lead names the row: its state picks the tab, its score places the row. A PR waiting on me leads, so a
-            // row that counts as waiting also shows as the work waiting, not as the approved PR beside it.
+            // row that counts as waiting also shows as the work waiting, not as the approved PR beside it; a review leads
+            // a PR that waits only for a reply to a mention, which the Mentions tab shows anyway.
             let stale = |i: &ReviewItem| i.state == ReviewState::Stale;
             mine.sort_by(|a, b| {
-                a.hidden.cmp(&b.hidden).then(stale(a).cmp(&stale(b))).then(b.actionable.cmp(&a.actionable)).then(b.score.cmp(&a.score))
+                a.hidden
+                    .cmp(&b.hidden)
+                    .then(stale(a).cmp(&stale(b)))
+                    .then(b.waits_on_work().cmp(&a.waits_on_work()))
+                    .then(b.actionable.cmp(&a.actionable))
+                    .then(b.score.cmp(&a.score))
             });
             let others: Vec<&Related> = related.iter().filter(|r| r.provider == provider && r.branch == branch).collect();
             let lead = mine[0];
@@ -369,7 +375,7 @@ mod tests {
 
     #[test]
     fn group_twoPrsWaitingOnMe_theHigherScoreLeads() {
-        let my_pr_needing_work = ReviewItem { state: ReviewState::Mine, ..item(1, "Api", "feature/x", 90) };
+        let my_pr_needing_work = ReviewItem { state: ReviewState::Mine, objections: 1, ..item(1, "Api", "feature/x", 90) };
         let rows = group(&[item(2, "Web", "feature/x", 50), my_pr_needing_work], &[], &HashMap::new(), &Tracker::None);
         assert_eq!(rows[0].summary.state, ReviewState::Mine);
         assert_eq!(counts(&rows), Counts { reviews: 0, mine: 1 });
@@ -386,6 +392,15 @@ mod tests {
 
         let all_hidden = group(&[hidden_review], &[], &HashMap::new(), &Tracker::None);
         assert!(all_hidden[0].summary.hidden && !all_hidden[0].summary.actionable, "the list's next review relies on this");
+    }
+
+    #[test]
+    fn group_reviewLeadsAnApprovedPrWaitingOnlyForAReply() {
+        let mention = Some(crate::score::Mention { by: "ann".into(), at: at(-1) });
+        let asked = ReviewItem { state: ReviewState::Approved, mention, ..item(1, "Api", "feature/x", 40) };
+        let rows = group(&[asked, ReviewItem { draft: true, ..item(2, "Web", "feature/x", 10) }], &[], &HashMap::new(), &Tracker::None);
+        assert_eq!((rows[0].summary.id, rows[0].summary.state), (2, ReviewState::NeedsReview));
+        assert!(rows[0].summary.mention.is_some(), "the row still shows in Mentions");
     }
 
     #[test]

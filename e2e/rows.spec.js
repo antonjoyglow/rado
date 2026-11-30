@@ -206,7 +206,7 @@ test("a mentioned row shows in Mentions beside its own tab, and leaves Mentions 
   await page.locator("#tab-mentioned").click();
   await expect(page.locator("#tab-mentioned .n")).toHaveText("1");
   await expect(page.locator(".row .title")).toHaveText(["Approved but asked"]);
-  await expect(page.locator(".row .fact-tag", { hasText: "@ ann" })).toHaveAttribute("title", "ann mentioned you; you haven't commented since");
+  await expect(page.locator(".row .fact-tag", { hasText: "@ ann" })).toHaveAttribute("title", "ann mentioned you; you haven't answered since");
   await expect(page.locator("#tab-approved .n")).toHaveText("1");
 
   await emit(page, "snapshot", snapshot({ items: [approved({ actionable: false }), item({ id: 42, title: "Plain review" })] }));

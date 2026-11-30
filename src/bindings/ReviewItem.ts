@@ -50,7 +50,7 @@ approvals: number,
  */
 objections: number, comments: CommentStats | null, 
 /**
- * Someone else's latest mention of me, when I haven't commented since; the Mentions tab lists these rows.
+ * Someone else's latest mention of me, when I haven't commented, reviewed or voted since; the Mentions tab lists these rows.
  */
 mention: Mention | null, 
 /**

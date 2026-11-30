@@ -28,7 +28,6 @@ fragment pr on PullRequest {
   comments { totalCount }
 }
 fragment talk on PullRequest {
-  body
   recentComments: comments(last: 20) { nodes { author { __typename login } body createdAt } }
   recentReviews: reviews(last: 20) { nodes { author { __typename login } body submittedAt } }
 }
@@ -131,10 +130,8 @@ pub struct PullRequest {
     /// Only for the agent flag, so a missing or null list must not drop the PR.
     #[serde(default)]
     labels: Option<Nodes<Option<Label>>>,
-    /// The description, and the latest comments and reviews: only on the searches with `talk`. Only for mentions, so
-    /// like `labels` a null must not drop the PR.
-    #[serde(default)]
-    body: Option<String>,
+    /// The latest comments and reviews: only on the searches with `talk`. Only for mentions, so like `labels` a null
+    /// must not drop the PR.
     #[serde(default)]
     recent_comments: Option<Nodes<Option<Said>>>,
     #[serde(default)]
@@ -269,8 +266,8 @@ fn parse(body: &[u8]) -> Result<Fetched, String> {
     // Mentioned runs over for anyone mentioned on many open PRs; sorted by update, its first 50 hold the recent
     // mentions, so it never warns.
     let truncated = [Some(&requested), Some(&reviewed), Some(&mine), watched.as_ref()].iter().flatten().any(|s| s.issue_count > 100);
-    // My own PRs never reach the review queue, so only errors or the other searches running over make it partial.
-    let partial = !messages.is_empty() || [Some(&requested), Some(&reviewed), watched.as_ref()].iter().flatten().any(|s| s.issue_count > 100);
+    // Mine counts too now: a mention on my own PR is queued.
+    let partial = !messages.is_empty() || truncated;
     let mut prs: Vec<(PullRequest, Found)> = Vec::new();
     // The searches with `talk` first: a PR keeps the node of the first search that found it.
     let searches = [
@@ -330,8 +327,9 @@ fn items(fetched: &Fetched, now: DateTime<Utc>) -> (Vec<ReviewItem>, HashMap<i64
     (items, urls, threads)
 }
 
-/// The latest mention of me by a person in the description, a comment or a review, unless I commented or reviewed
-/// since. Bots (a CLA or welcome bot greeting the author) don't count.
+/// The latest mention of me by a person in a comment or a review, unless I commented or reviewed since. Bots (a CLA
+/// or welcome bot greeting the author) don't count. Not the description: it never leaves the window of 20, so it would
+/// come back once my answer to it dropped out.
 fn mention(pr: &PullRequest, viewer: &str) -> Option<Mention> {
     let is_me = |a: &Option<Login>| a.as_ref().is_some_and(|l| l.login.eq_ignore_ascii_case(viewer));
     let says_me = |a: &Option<Login>, body: Option<&str>| {
@@ -341,10 +339,9 @@ fn mention(pr: &PullRequest, viewer: &str) -> Option<Mention> {
     fn name(a: &Option<Login>) -> &str {
         a.as_ref().map_or("ghost", |l| l.login.as_str())
     }
-    let description = pr.body.as_deref().map(|body| (is_me(&pr.author), says_me(&pr.author, Some(body)), name(&pr.author), pr.created_at));
     let said = [&pr.recent_comments, &pr.recent_reviews].into_iter().flatten().flat_map(|n| &n.nodes).flatten();
     let said = said.filter_map(|s| Some((is_me(&s.author), says_me(&s.author, s.body.as_deref()), name(&s.author), s.created_at?)));
-    score::pending_mention(description.into_iter().chain(said))
+    score::pending_mention(said)
 }
 
 /// Labels that mark a PR as written by an agent, compared whole and without case.
@@ -506,11 +503,10 @@ pub(crate) mod tests {
     }
 
     /// `node` with the `talk` fields: comments and reviews as (login, body, hours before `now()`).
-    fn talking(mut pr: serde_json::Value, description: &str, comments: &[(&str, &str, i64)], reviews: &[(&str, &str, i64)]) -> serde_json::Value {
+    fn talking(mut pr: serde_json::Value, comments: &[(&str, &str, i64)], reviews: &[(&str, &str, i64)]) -> serde_json::Value {
         let said = |list: &[(&str, &str, i64)], at: &str| -> Vec<serde_json::Value> {
             list.iter().map(|(login, body, hours)| serde_json::json!({ "author": { "login": login }, "body": body, at: (now() - chrono::Duration::hours(*hours)).to_rfc3339() })).collect()
         };
-        pr["body"] = description.into();
         pr["recentComments"] = serde_json::json!({ "nodes": said(comments, "createdAt") });
         pr["recentReviews"] = serde_json::json!({ "nodes": said(reviews, "submittedAt") });
         pr
@@ -523,7 +519,7 @@ pub(crate) mod tests {
 
     #[test]
     fn mentionedOnAnotherPr_isMentionedWithWhoAndWhen() {
-        let pr = talking(node(1, "a", &[], &[]), "", &[("ann", "@me can you look?", 2)], &[]);
+        let pr = talking(node(1, "a", &[], &[]), &[("ann", "@me can you look?", 2)], &[]);
         let (items, threads) = polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr]));
         assert_eq!((items[0].state, items[0].tier), (ReviewState::Mentioned, score::Tier::Low));
         assert_eq!(threads[&1].mention, Some(Mention { by: "ann".into(), at: now() - chrono::Duration::hours(2) }));
@@ -531,24 +527,25 @@ pub(crate) mod tests {
 
     #[test]
     fn mentionedThenIRepliedOrReviewed_isLeftOut() {
-        let commented = talking(node(1, "a", &[], &[]), "", &[("ann", "@me ?", 3), ("me", "done", 1)], &[]);
-        let reviewed = talking(node(2, "a", &[], &[]), "", &[("ann", "@me ?", 3)], &[("Me", "", 1)]);
+        let commented = talking(node(1, "a", &[], &[]), &[("ann", "@me ?", 3), ("me", "done", 1)], &[]);
+        let reviewed = talking(node(2, "a", &[], &[]), &[("ann", "@me ?", 3)], &[("Me", "", 1)]);
         assert!(polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![commented, reviewed])).0.is_empty());
     }
 
     #[test]
-    fn mentionInTheDescription_counts_andAnUnsubmittedReviewIsNoReply() {
-        let mut pr = talking(node(1, "a", &[], &[]), "cc @me", &[], &[]);
-        pr["recentReviews"]["nodes"] = serde_json::json!([{ "author": { "login": "me" }, "body": "", "submittedAt": null }]);
+    fn mentionInAReview_counts_andAnUnsubmittedReviewIsNoReply() {
+        let mut pr = talking(node(1, "a", &[], &[]), &[], &[("bo", "LGTM, but @me should look", 2)]);
+        pr["recentReviews"]["nodes"].as_array_mut().unwrap().push(serde_json::json!({ "author": { "login": "me" }, "body": "", "submittedAt": null }));
+        pr["body"] = "cc @me".into();
         let (items, threads) = polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr]));
         assert_eq!(items[0].state, ReviewState::Mentioned);
-        assert_eq!(threads[&1].mention.as_ref().map(|m| m.by.as_str()), Some("a"));
+        assert_eq!(threads[&1].mention.as_ref().map(|m| m.by.as_str()), Some("bo"), "the description doesn't count");
     }
 
     #[test]
     fn requestedAndMentioned_staysNeedsReviewWithTheMention() {
         let plain = node(1, "a", &[ME], &[]);
-        let pr = talking(plain.clone(), "", &[("ann", "@ME please", 1)], &[]);
+        let pr = talking(plain.clone(), &[("ann", "@ME please", 1)], &[]);
         let (items, threads) = polled(&with_mentioned(&body(vec![plain], vec![], vec![]), vec![pr]));
         assert_eq!((items.len(), items[0].state, items[0].via_group), (1, ReviewState::NeedsReview, false));
         assert!(threads[&1].mention.is_some());
@@ -556,7 +553,7 @@ pub(crate) mod tests {
 
     #[test]
     fn mentionOnMyOwnPr_staysMineWithTheMention() {
-        let pr = talking(node(1, "me", &[], &[]), "", &[("ann", "@me why?", 1)], &[]);
+        let pr = talking(node(1, "me", &[], &[]), &[("ann", "@me why?", 1)], &[]);
         let (items, threads) = polled(&body(vec![], vec![], vec![pr]));
         assert_eq!(items[0].state, ReviewState::Mine);
         assert!(threads[&1].mention.is_some());
@@ -565,7 +562,7 @@ pub(crate) mod tests {
     #[test]
     fn myPrAlsoFoundByReviewed_keepsTheMentionFromMine() {
         let plain = node(1, "me", &[], &[("x", "COMMENTED", "head")]);
-        let talking = talking(plain.clone(), "", &[("ann", "@me why?", 1)], &[]);
+        let talking = talking(plain.clone(), &[("ann", "@me why?", 1)], &[]);
         let (items, threads) = polled(&body(vec![], vec![plain], vec![talking]));
         assert_eq!(items[0].state, ReviewState::Mine);
         assert!(threads[&1].mention.is_some());
@@ -573,15 +570,14 @@ pub(crate) mod tests {
 
     #[test]
     fn botMentioningMe_isNoMention() {
-        let mut pr = talking(node(1, "me", &[], &[]), "", &[("cla-bot", "@me please sign the CLA", 1)], &[]);
+        let mut pr = talking(node(1, "me", &[], &[]), &[("cla-bot", "@me please sign the CLA", 1)], &[]);
         pr["recentComments"]["nodes"][0]["author"]["__typename"] = "Bot".into();
         assert!(polled(&body(vec![], vec![], vec![pr])).1[&1].mention.is_none());
     }
 
     #[test]
     fn nullTalk_keepsThePr() {
-        let mut pr = talking(node(1, "a", &[], &[]), "", &[("ann", "@me ?", 1)], &[]);
-        pr["body"] = serde_json::Value::Null;
+        let mut pr = talking(node(1, "a", &[], &[]), &[("ann", "@me ?", 1)], &[]);
         pr["recentComments"]["nodes"].as_array_mut().unwrap().push(serde_json::Value::Null);
         pr["recentReviews"]["nodes"] = serde_json::json!([{ "author": null, "body": null, "submittedAt": null }]);
         let (items, threads) = polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr]));
@@ -797,11 +793,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn manyOfMyOwnPrs_warnButDontMakeTheReviewsPartial() {
+    fn manyOfMyOwnPrs_warnAndMakeTheQueuePartial_sinceTheirMentionsAreQueued() {
         let mut json: serde_json::Value = serde_json::from_slice(&body(vec![], vec![], vec![node(1, "me", &[], &[])])).unwrap();
         json["data"]["mine"]["issueCount"] = 140.into();
         let fetched = parse(&serde_json::to_vec(&json).unwrap()).unwrap();
-        assert!(fetched.warning.is_some() && !fetched.partial);
+        assert!(fetched.warning.is_some() && fetched.partial);
         assert!(partial(&[1]).partial);
     }
 

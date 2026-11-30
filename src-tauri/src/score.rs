@@ -77,13 +77,18 @@ pub struct ReviewItem {
     /// Individual reviewers who rejected or are waiting for the author.
     pub objections: u32,
     pub comments: Option<CommentStats>,
-    /// Someone else's latest mention of me, when I haven't commented since; the Mentions tab lists these rows.
+    /// Someone else's latest mention of me, when I haven't commented, reviewed or voted since; the Mentions tab lists these rows.
     pub mention: Option<Mention>,
     /// Waiting on me: a review to do, or my own PR with rejections or unresolved threads. Never true for a hidden row.
     pub actionable: bool,
 }
 
 impl ReviewItem {
+    /// Waiting on a review or on my own PR's work, not only on a reply to a mention.
+    pub fn waits_on_work(&self) -> bool {
+        self.actionable && (self.state.is_actionable() || self.needs_my_work())
+    }
+
     fn needs_my_work(&self) -> bool {
         self.state == ReviewState::Mine && (self.objections > 0 || self.comments.is_some_and(|c| c.open_threads > 0))
     }
@@ -124,7 +129,7 @@ pub fn attach_threads(items: &mut [ReviewItem], threads: &HashMap<i64, PrThreads
         if item.needs_my_work() || (item.mention.is_some() && item.state != ReviewState::Stale) {
             item.actionable = true;
             item.score += 40;
-            item.tier = item.tier.max(Tier::Normal);
+            item.tier = tier(item.state, item.score).max(Tier::Normal);
         }
     }
 }

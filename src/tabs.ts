@@ -6,7 +6,7 @@ export type SectionKey = ReviewState | "hidden";
 export const SECTIONS: readonly { key: SectionKey; label: string; title: string }[] = [
   { key: "needsReview", label: "Review", title: "Needs your review" },
   { key: "reReview", label: "Re-review", title: "New pushes since your vote" },
-  { key: "mentioned", label: "Mentions", title: "Mentioned, and you haven't commented since" },
+  { key: "mentioned", label: "Mentions", title: "Mentioned, and you haven't answered since" },
   { key: "mine", label: "Mine", title: "Your PRs" },
   { key: "waitingOnAuthor", label: "Author", title: "Waiting on author" },
   { key: "approved", label: "Approved", title: "Approved by you or your team" },

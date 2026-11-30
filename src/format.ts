@@ -123,7 +123,7 @@ export function rowFacts(item: ReviewItem): RowFact[] {
   const facts: (RowFact | false | null)[] = [
     ...(item.members.length > 1 ? [{ text: `${item.members.length} PRs`, kind: "tag" as const }, { text: item.branch, kind: "branch" as const }] : []),
     { text: item.author },
-    item.mention && { text: `@ ${item.mention.by}`, kind: "tag", title: `${item.mention.by} mentioned you; you haven't commented since` },
+    item.mention && { text: `@ ${item.mention.by}`, kind: "tag", title: `${item.mention.by} mentioned you; you haven't answered since` },
     item.required && { text: "required", kind: "required" },
     approvals > 0 && { text: `✓ ${approvals}`, kind: "approved", title: `${approvals} approved` },
     objections > 0 && { text: `✗ ${objections}`, kind: "objected", title: `${objections} rejected or waiting for author` },

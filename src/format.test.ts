@@ -158,7 +158,7 @@ describe("rowFacts", () => {
   it("pendingMention_namesWhoAfterTheAuthor", () =>
     expect(rowFacts(item({ mention: { by: "ann", at: "2026-11-04T10:00:00Z" } }))).toEqual([
       { text: "a" },
-      { text: "@ ann", kind: "tag", title: "ann mentioned you; you haven't commented since" },
+      { text: "@ ann", kind: "tag", title: "ann mentioned you; you haven't answered since" },
     ]));
 
   it("aggregate_splitsCountBranchAndAuthorIntoSeparatePhrases", () =>
