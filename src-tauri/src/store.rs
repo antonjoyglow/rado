@@ -333,6 +333,10 @@ impl Store {
         Self { data_dir: data_dir.into(), secrets, frozen: AtomicBool::new(false) }
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     fn settings_path(&self) -> PathBuf {
         queue::settings_path(&self.data_dir)
     }
