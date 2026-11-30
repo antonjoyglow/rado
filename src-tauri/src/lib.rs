@@ -225,7 +225,11 @@ async fn poll_ado(
 }
 
 fn apply(app: &AppHandle, generation: u64, ado: Poll<ado::Fetched>, github: Poll<github::Fetched>) {
-    let Outcome { fresh, notify } = session(app, |s| s.apply_poll(generation, ado, github, Utc::now()));
+    let Outcome { fresh, notify, queue } = session(app, |s| s.apply_poll(generation, ado, github, Utc::now()));
+    if let Some(queue) = queue {
+        let saved = queue.save();
+        session(app, |s| s.queue_saved(generation, saved));
+    }
     if fresh.is_empty() {
         return;
     }

@@ -58,57 +58,14 @@ pub struct ReviewRow {
     pub members: Vec<Member>,
     /// Age of the row's most recently opened PR; "Your PRs" sorts on it, newest first.
     pub newest_age_hours: i64,
-    /// The tracker's issue key in the branch name, such as `ABC-12` in `feature/ABC-12-login`; none without a tracker.
+    /// The tracker's issue key in the branch name, such as `ABC-12` in `feature/ABC-12-login`; none without a tracker or its team keys.
     pub ticket: Option<String>,
 }
 
-/// Standards whose names look like keys: `fix/UTF-8`, `ISO-8601`, `SHA-256`.
-const NOT_KEYS: [&str; 3] = ["UTF", "ISO", "SHA"];
-
-/// The first `KEY-123` in a branch, upper-cased. With team `keys`, only those count, in any case, at the start
-/// or after `/`, `-` or `_`; `hoo-342-343-title` gives the first number, `HOO-342`, and Jira's `MY_PROJ-12`
-/// counts whole. Without them: letters and
-/// digits starting with a letter, a dash and digits, standing alone between non-alphanumeric characters. An
-/// upper-case key counts anywhere. With `any_case`, a lower-case one counts too in Linear's default shape,
-/// `anton/eng-123-title`: letters only, right after a `/`, and followed by more name. `release-2026` and
-/// `renovate/node-20` stay plain branches; `chore/node-18-upgrade` reads as a key, which team keys rule out.
-pub fn ticket_key(branch: &str, any_case: bool, keys: &[String]) -> Option<String> {
-    if !keys.is_empty() {
-        return team_key(branch, keys);
-    }
-    let bytes = branch.as_bytes();
-    let alnum = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric());
-    (0..bytes.len()).find_map(|start| {
-        if !bytes[start].is_ascii_alphabetic() || branch[..start].chars().next_back().is_some_and(char::is_alphanumeric) {
-            return None;
-        }
-        let mut i = start;
-        while alnum(i) {
-            i += 1;
-        }
-        let prefix = &branch[start..i];
-        if bytes.get(i) != Some(&b'-') || NOT_KEYS.iter().any(|k| k.eq_ignore_ascii_case(prefix)) {
-            return None;
-        }
-        let digits = i + 1;
-        let mut end = digits;
-        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-            end += 1;
-        }
-        // `CVE-2024-3094`: a second dash and digits make an id, not a key.
-        if end == digits || letter_or_digit_at(branch, end) || (bytes.get(end) == Some(&b'-') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)) {
-            return None;
-        }
-        let upper = !prefix.bytes().any(|b| b.is_ascii_lowercase());
-        let linear_shape = start > 0
-            && bytes[start - 1] == b'/'
-            && prefix.bytes().all(|b| b.is_ascii_alphabetic())
-            && matches!(bytes.get(end), Some(b'-' | b'_'));
-        (upper || (any_case && linear_shape)).then(|| branch[start..end].to_ascii_uppercase())
-    })
-}
-
-fn team_key(branch: &str, keys: &[String]) -> Option<String> {
+/// The first team key in a branch with its number, upper-cased: a key from `keys`, in any case, at the start or after
+/// `/`, `-` or `_`, then a dash and digits. `hoo-342-343-title` gives the first number, `HOO-342`, and Jira's
+/// `MY_PROJ-12` counts whole. Without keys there is none: nothing in `fix/HTTP-2-push` tells it from `ABC-12`.
+pub fn ticket_key(branch: &str, keys: &[String]) -> Option<String> {
     let bytes = branch.as_bytes();
     let alnum = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric());
     (0..bytes.len()).find_map(|start| {
@@ -149,7 +106,7 @@ pub fn shared_name(branch: &str) -> bool {
 }
 
 /// Groups my ranked PRs by source branch, adds the related PRs on those branches, and orders rows by score.
-/// Rows carry ticket keys only when the workspace has a tracker.
+/// Rows carry ticket keys only when the workspace has a tracker with team keys.
 pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, String>, tracker: &Tracker) -> Vec<ReviewRow> {
     let mut groups: Vec<(Provider, &str, Vec<&ReviewItem>)> = Vec::new();
     for item in items {
@@ -237,8 +194,7 @@ pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, Stri
             let newest_age_hours = mine.iter().map(|m| m.age_hours).min().unwrap_or_default();
             let ticket = match tracker {
                 Tracker::None => None,
-                Tracker::Jira { keys, .. } => ticket_key(branch, false, keys),
-                Tracker::Linear { keys, .. } => ticket_key(branch, true, keys),
+                Tracker::Jira { keys, .. } | Tracker::Linear { keys, .. } => ticket_key(branch, keys),
             };
             ReviewRow { key, summary, members, newest_age_hours, ticket }
         })
@@ -574,21 +530,25 @@ mod tests {
         ReviewItem { provider, ..item(1, "Api", branch, 60) }
     }
 
-    fn jira() -> Tracker {
-        Tracker::Jira { site: "acme.atlassian.net".into(), keys: Vec::new() }
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(|k| k.to_string()).collect()
     }
 
-    fn linear() -> Tracker {
-        Tracker::Linear { workspace: "acme".into(), keys: Vec::new() }
+    fn jira(team_keys: &[&str]) -> Tracker {
+        Tracker::Jira { site: "acme.atlassian.net".into(), keys: keys(team_keys) }
+    }
+
+    fn linear(team_keys: &[&str]) -> Tracker {
+        Tracker::Linear { workspace: "acme".into(), keys: keys(team_keys) }
     }
 
     #[test]
     fn group_branchWithIssueKey_carriesTheTicketOnBothProviders() {
         for provider in [Provider::Ado, Provider::GitHub] {
-            let rows = group(&[on(provider, "feature/ABC-12-login")], &[], &urls(&[1]), &jira());
+            let rows = group(&[on(provider, "feature/ABC-12-login")], &[], &urls(&[1]), &jira(&["ABC"]));
             assert_eq!(rows[0].ticket.as_deref(), Some("ABC-12"), "{provider:?}");
         }
-        let rows = group(&[on(Provider::GitHub, "anton/eng-123-add-login")], &[], &urls(&[1]), &linear());
+        let rows = group(&[on(Provider::GitHub, "anton/eng-123-add-login")], &[], &urls(&[1]), &linear(&["ENG"]));
         assert_eq!(rows[0].ticket.as_deref(), Some("ENG-123"));
     }
 
@@ -600,31 +560,72 @@ mod tests {
     }
 
     #[test]
-    fn group_githubBranchWithStandardName_hasNoTicket() {
-        for tracker in [jira(), linear()] {
-            for branch in ["fix/UTF-8", "fix/utf-8-decoding", "feature/ISO-8601-dates", "chore/SHA-256"] {
+    fn group_trackerWithoutTeamKeys_hasNoTicket() {
+        for tracker in [jira(&[]), linear(&[])] {
+            for branch in [
+                "chore/node-18-upgrade",
+                "fix/HTTP-2-push",
+                "feature/WCAG-21-contrast",
+                "feature/abc-1-ENG-123",
+                "feature/ABC-12-login",
+                "anton/eng-123-add-login",
+            ] {
                 assert_eq!(group(&[on(Provider::GitHub, branch)], &[], &urls(&[1]), &tracker)[0].ticket, None, "{branch} with {tracker:?}");
             }
         }
     }
 
     #[test]
-    fn ticketKey_upperCase_findsTheKeyInCommonBranchShapes() {
+    fn ticketKey_standardsAsTeamKeys_makeChipsOnlyWhenListed() {
+        let standards = keys(&["ISO", "UTF", "SHA"]);
+        for (branch, key) in [("feature/ISO-12-dates", Some("ISO-12")), ("fix/utf-8", Some("UTF-8")), ("chore/SHA-256", Some("SHA-256"))] {
+            assert_eq!(ticket_key(branch, &standards).as_deref(), key, "{branch}");
+        }
+        assert_eq!(ticket_key("fix/UTF-8", &keys(&["ABC"])), None);
+    }
+
+    /// Real branch names from a GitHub repo whose Linear team key is `HOO`, with the key each gives.
+    const HOO_BRANCHES: [(&str, Option<&str>); 22] = [
+        ("claude/hoo-342-343-355-player-card-panels", Some("HOO-342")),
+        ("antoncharalampidis/hoo-243-246-contracts-table", Some("HOO-243")),
+        ("codex/hoo-190-211-219-222-corrections", Some("HOO-190")),
+        ("codex/hoo-130-132-133-evidence", Some("HOO-130")),
+        ("hoo-312-overall-tournament-ranks", Some("HOO-312")),
+        ("hoo-315-shot-assist-quality", Some("HOO-315")),
+        ("antonchar/dependabot-120-d7f992", None),
+        ("codex/luna-6-high-default", None),
+        ("claude/sprint-3-player-deepdive", None),
+        ("codex/sprint-2-tactical-direction", None),
+        ("arch/wave-7-tickerq-migration", None),
+        ("arch/wave-3-user-slices", None),
+        ("codex/sprint-1-linear-stories", None),
+        ("jtsompos/hoo-404-fit-pooling", Some("HOO-404")),
+        ("codex/hoo-427-player-characteristics-v1", Some("HOO-427")),
+        ("antonchar/hoo-436-completion-and-progress-f6da32", Some("HOO-436")),
+        ("admin/hoo-344-season-development-chart-separate-domestic-vs-european", Some("HOO-344")),
+        ("research/hoo-387-synergy-eda", Some("HOO-387")),
+        ("dependabot/npm_and_yarn/hoopwise-ui/pnpm-d06417c1ec", None),
+        ("claude/pnpm-deps-2026-10-30", None),
+        ("antonchar/primeng-22-1-4", None),
+        ("antonchar/timescale-4gb-settings", None),
+    ];
+
+    #[test]
+    fn ticketKey_linearRepoBranches_matchOnlyHooAndNothingWithoutKeys() {
+        let keys = keys(&["HOO"]);
+        for (branch, key) in HOO_BRANCHES {
+            assert_eq!(ticket_key(branch, &keys).as_deref(), key, "{branch} with HOO");
+            assert_eq!(ticket_key(branch, &[]), None, "{branch} without keys");
+        }
+    }
+
+    #[test]
+    fn ticketKey_teamKeys_matchAnyCaseAtABoundaryOnly() {
+        let keys = keys(&["HOO", "ABC", "MY_PROJ", "X2Y", "O", "BC"]);
         for (branch, key) in [
             ("ABC-12", Some("ABC-12")),
-            ("feature/ABC-12", Some("ABC-12")),
             ("epic/ABC-4640", Some("ABC-4640")),
-            ("bugfix/ABC-7_null-check", Some("ABC-7")),
             ("users/me/X2Y-99-fix", Some("X2Y-99")),
-            ("feature/login-ABC-12", Some("ABC-12")),
-            ("fix/UTF-8", None),
-            ("feature/ISO-8601", None),
-            ("SHA-256-pin", None),
-            ("security/CVE-2024-3094", None),
-            ("feature/CVE-42-patch", Some("CVE-42")),
-            ("feature/abc-12-login", None),
-            ("feature/NOTE-", None),
-            ("release-2026", None),
             ("feature/MYABC-12x", None),
             ("featureABC-12", None),
             ("feature/HÖO-12", None),
@@ -632,73 +633,6 @@ mod tests {
             ("feature/über-ABC-12", Some("ABC-12")),
             ("feature/ABC-12ä", None),
             ("main", None),
-        ] {
-            assert_eq!(ticket_key(branch, false, &[]).as_deref(), key, "{branch}");
-        }
-    }
-
-    #[test]
-    fn ticketKey_anyCase_takesLinearBranchesAndUpperCasesTheKey() {
-        for (branch, key) in [
-            ("anton/eng-123-add-login", Some("ENG-123")),
-            ("anton/Eng-12_title", Some("ENG-12")),
-            ("feature/ABC-12", Some("ABC-12")),
-            ("anton/eng-123", None),
-            ("eng-7-fix", None),
-            ("phase-2-rollout", None),
-            ("release/v2-1-hotfix", None),
-            ("release-2026", None),
-            ("renovate/node-20", None),
-            ("dependabot/npm_and_yarn/vite-5.4.2", None),
-            ("upgrade-node-20-lts", None),
-            ("fix/utf-8-decoding", None),
-            ("docs/iso-8601-dates", None),
-            ("ci/sha-256-pin", None),
-            ("anton/add-eng-12-x", None),
-        ] {
-            assert_eq!(ticket_key(branch, true, &[]).as_deref(), key, "{branch}");
-        }
-    }
-
-    /// Real branch names from a GitHub repo whose Linear team key is `HOO`: (branch, with keys `HOO`, with no keys).
-    const HOO_BRANCHES: [(&str, Option<&str>, Option<&str>); 22] = [
-        ("claude/hoo-342-343-355-player-card-panels", Some("HOO-342"), None),
-        ("antoncharalampidis/hoo-243-246-contracts-table", Some("HOO-243"), None),
-        ("codex/hoo-190-211-219-222-corrections", Some("HOO-190"), None),
-        ("codex/hoo-130-132-133-evidence", Some("HOO-130"), None),
-        ("hoo-312-overall-tournament-ranks", Some("HOO-312"), None),
-        ("hoo-315-shot-assist-quality", Some("HOO-315"), None),
-        ("antonchar/dependabot-120-d7f992", None, Some("DEPENDABOT-120")),
-        ("codex/luna-6-high-default", None, Some("LUNA-6")),
-        ("claude/sprint-3-player-deepdive", None, Some("SPRINT-3")),
-        ("codex/sprint-2-tactical-direction", None, Some("SPRINT-2")),
-        ("arch/wave-7-tickerq-migration", None, Some("WAVE-7")),
-        ("arch/wave-3-user-slices", None, Some("WAVE-3")),
-        ("codex/sprint-1-linear-stories", None, Some("SPRINT-1")),
-        ("jtsompos/hoo-404-fit-pooling", Some("HOO-404"), Some("HOO-404")),
-        ("codex/hoo-427-player-characteristics-v1", Some("HOO-427"), Some("HOO-427")),
-        ("antonchar/hoo-436-completion-and-progress-f6da32", Some("HOO-436"), Some("HOO-436")),
-        ("admin/hoo-344-season-development-chart-separate-domestic-vs-european", Some("HOO-344"), Some("HOO-344")),
-        ("research/hoo-387-synergy-eda", Some("HOO-387"), Some("HOO-387")),
-        ("dependabot/npm_and_yarn/hoopwise-ui/pnpm-d06417c1ec", None, None),
-        ("claude/pnpm-deps-2026-10-30", None, None),
-        ("antonchar/primeng-22-1-4", None, None),
-        ("antonchar/timescale-4gb-settings", None, None),
-    ];
-
-    #[test]
-    fn ticketKey_linearRepoBranches_teamKeysMatchOnlyHooAndNoKeysKeepTheOldHeuristic() {
-        let keys = ["HOO".to_string()];
-        for (branch, with_keys, without) in HOO_BRANCHES {
-            assert_eq!(ticket_key(branch, true, &keys).as_deref(), with_keys, "{branch} with HOO");
-            assert_eq!(ticket_key(branch, true, &[]).as_deref(), without, "{branch} without keys");
-        }
-    }
-
-    #[test]
-    fn ticketKey_teamKeys_matchAnyCaseAtABoundaryOnly() {
-        let keys = ["HOO".to_string(), "ABC".to_string(), "MY_PROJ".to_string()];
-        for (branch, key) in [
             ("feature/ABC-12-login", Some("ABC-12")),
             ("feature/MY_PROJ-12", Some("MY_PROJ-12")),
             ("feature/proj-12", None),
@@ -716,16 +650,8 @@ mod tests {
             ("feature/hoo-v2", None),
             ("feature/ENG-12", None),
         ] {
-            assert_eq!(ticket_key(branch, false, &keys).as_deref(), key, "{branch}");
+            assert_eq!(ticket_key(branch, &keys).as_deref(), key, "{branch}");
         }
-    }
-
-    #[test]
-    fn group_trackerWithTeamKeys_usesThem() {
-        let tracker = Tracker::Linear { workspace: "acme".into(), keys: vec!["HOO".into()] };
-        let ticket = |branch: &str| group(&[on(Provider::GitHub, branch)], &[], &urls(&[1]), &tracker)[0].ticket.clone();
-        assert_eq!(ticket("hoo-312-overall-tournament-ranks").as_deref(), Some("HOO-312"));
-        assert_eq!(ticket("claude/sprint-3-player-deepdive"), None);
     }
 
     #[test]
