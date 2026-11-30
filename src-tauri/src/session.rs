@@ -462,7 +462,8 @@ impl Session {
         let ws = &mut self.ws;
         // Only an organization that answers replaces the old one's votes and hidden PRs, so a typo corrected before it
         // answers loses nothing. With no record (files from 0.10.0, or an organization edited outside Rado) they are
-        // the current organization's. While the record can't be read, the answer counts as failed.
+        // the current organization's; a damaged record names an unknown one. While the record can't be read, the
+        // answer counts as failed.
         let mut forget = false;
         let ado = match ado {
             Poll::Fresh(fetched) => match self.store.vote_organization(&self.settings.active_workspace) {
@@ -764,7 +765,9 @@ impl Session {
         if org_changed {
             let recorded = self.store.vote_organization(&id).map_err(|e| format!("Not saved: {e}"))?;
             let owner = self.state_of(&id).and_then(|s| s.organization.clone()).or_else(|| recorded.clone()).unwrap_or(old_org);
-            if !recorded.is_some_and(|r| r.eq_ignore_ascii_case(&owner)) {
+            // No organization owns them (none was set, or a damaged settings.json lost it): recording "" would make the
+            // first answer forget them, though it may come from the organization they belong to.
+            if !owner.is_empty() && !recorded.is_some_and(|r| r.eq_ignore_ascii_case(&owner)) {
                 self.store.save_vote_organization(&id, &owner).map_err(|e| format!("Not saved: {e}"))?;
             }
         }
@@ -1628,6 +1631,29 @@ pub(crate) mod tests {
         apply_ado(&mut s, approved_101());
         assert_eq!((s.ws.items[0].state, s.store.memory("a")), (ReviewState::ReReview, voted));
         assert_eq!(recorded(&s, "a").as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn saveWorkspace_organizationLostFromTheFile_retypedAndAnswering_keepsMyVotes() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("org-lost");
+        let voted = on_acme(&mut s, "a");
+        // A hand-edited `"organization": null` loads as none.
+        s.settings.workspaces[0].azure_dev_ops.organization.clear();
+        set_organization(&mut s, "a", "acme");
+        assert_eq!(recorded(&s, "a"), None, "no organization to name as the owner");
+        apply_ado(&mut s, approved_101());
+        assert_eq!((s.ws.items[0].state, s.store.memory("a")), (ReviewState::ReReview, voted));
+    }
+
+    #[test]
+    fn applyPoll_organizationRecordDamaged_forgetsTheVotesAtTheFirstAnswer() {
+        let Fixture { mut s, dir, .. } = two_workspaces("org-record-damaged");
+        on_acme(&mut s, "a");
+        std::fs::write(queue::workspace_dir(&dir.0, "a").join("votes-organization.json"), "\"acm").expect("damaged");
+        apply_ado(&mut s, approved_101());
+        assert_eq!(s.ws.items[0].state, ReviewState::Approved, "the votes may be another organization's");
+        assert_eq!((s.store.memory("a")[&101].commit.as_str(), recorded(&s, "a").as_deref()), ("sha1", Some("acme")));
+        assert_eq!(s.store.hidden("a"), store::Hidden::from([(7, Some(Provider::GitHub))]), "GitHub's hidden PR stays");
     }
 
     #[test]
