@@ -1,5 +1,5 @@
 //! The e-ink endpoint: API v1 for the PocketBook app in `ink/`, served on the laptop's Wi-Fi address while a pairing
-//! token exists. It only reads: `GET /v1/list` answers from the same session the list window shows.
+//! token exists. Every answer comes from the same session and row operations the list window uses.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::collections::HashMap;
@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::group::{Counts, ReviewRow};
+use crate::group::{self, Counts, ReviewRow};
 use crate::score::{ReviewState, Tier};
 use crate::session::Session;
 use crate::store::Secrets;
@@ -22,7 +22,7 @@ use crate::store::Secrets;
 pub const PORT: u16 = 7878;
 const TOKEN_KEY: &str = "ink-token";
 const MAX_REQUEST: usize = 16 * 1024;
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTIONS_PER_PEER: usize = 4;
 /// How often the listener checks whether the Wi-Fi address changed, and retries after it couldn't listen.
 const ADDRESS_CHECK: Duration = Duration::from_secs(60);
@@ -45,8 +45,11 @@ struct Row {
     tab: Tab,
     tier: Tier,
     title: String,
+    ticket: Option<String>,
     age_hours: i64,
     waiting: bool,
+    /// The row holds a PR of mine, so hiding it says "Hide" rather than "Not mine".
+    holds_mine: bool,
     draft: Option<Draft>,
 }
 
@@ -64,10 +67,11 @@ enum Tab {
     Hidden,
 }
 
-/// An agent's draft on one of the row's PRs. Braced, so it serialises as `{}`: a unit struct would be `null`, which
-/// the device reads as no draft.
+/// An agent's draft on one of the row's PRs; `linked` when one of them has a link to open.
 #[derive(Debug, Serialize)]
-struct Draft {}
+struct Draft {
+    linked: bool,
+}
 
 fn tab(row: &ReviewRow) -> Tab {
     if row.summary.hidden {
@@ -86,14 +90,17 @@ fn tab(row: &ReviewRow) -> Tab {
 
 impl From<ReviewRow> for Row {
     fn from(row: ReviewRow) -> Self {
+        let drafts: Vec<_> = row.members.iter().filter_map(|m| m.agent_draft.as_ref()).collect();
         Self {
             tab: tab(&row),
             // As the list window draws it.
             tier: if row.summary.hidden { Tier::Low } else { row.summary.tier },
             title: row.summary.title,
+            ticket: row.ticket,
             age_hours: row.summary.age_hours,
             waiting: row.summary.actionable,
-            draft: row.members.iter().any(|m| m.agent_draft.is_some()).then_some(Draft {}),
+            holds_mine: row.members.iter().any(|m| m.state == Some(ReviewState::Mine)),
+            draft: (!drafts.is_empty()).then(|| Draft { linked: drafts.iter().any(|d| d.host.is_some()) }),
             key: row.key,
         }
     }
@@ -129,9 +136,13 @@ fn without_links(text: &str) -> String {
         .join(" ")
 }
 
-/// Rado as the endpoint sees it.
+/// Rado as the endpoint sees it. The app runs `change` through the same path as its commands, so windows get the
+/// new snapshot and the poller wakes when asked, and `open` opens links in the browser chosen in settings. `open`
+/// waits on the main thread, which may want the session's lock, so it is never called inside `read` or `change`.
 pub trait Rado {
     fn read<T>(&self, f: impl FnOnce(&Session) -> T) -> T;
+    fn change<T>(&self, f: impl FnOnce(&mut Session) -> T) -> T;
+    fn open(&self, urls: Vec<String>) -> Result<(), String>;
 }
 
 #[derive(Debug)]
@@ -140,6 +151,7 @@ pub struct Request {
     pub path: String,
     pub authorization: Option<String>,
     pub if_none_match: Option<String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -150,9 +162,19 @@ pub struct Response {
 }
 
 impl Response {
+    fn empty(status: u16) -> Self {
+        Self { status, etag: None, body: None }
+    }
+
     fn error(status: u16, text: &str) -> Self {
         Self { status, etag: None, body: Some(serde_json::json!({ "error": text }).to_string()) }
     }
+}
+
+/// The row an action is for, by the key `GET /v1/list` gave it.
+#[derive(Deserialize)]
+struct RowAction {
+    key: String,
 }
 
 /// Answers one request. `token` is the pairing token, `None` once it was removed.
@@ -173,8 +195,56 @@ pub fn handle(rado: &impl Rado, token: Option<&str>, request: &Request) -> Respo
             }
             Response { status: 200, etag: Some(etag), body: Some(body) }
         }
+        ("POST", "/v1/refresh") => {
+            rado.change(|s| s.refresh(Utc::now()));
+            Response::empty(204)
+        }
+        ("POST", "/v1/open") => on_row(rado, request, |_, row| Ok(group::open_urls(&row))),
+        ("POST", "/v1/ticket") => on_row(rado, request, |s, row| s.ticket_url(&row.key).map(|url| vec![url])),
+        ("POST", "/v1/draft") => on_row(rado, request, draft_urls),
+        ("POST", "/v1/hide") => match body::<RowAction>(request) {
+            Err(response) => response,
+            // One lock for the lookup and the change, so a poll between them can't turn a gone row into a save error.
+            // The rest of a save error is a path on the laptop.
+            Ok(a) => answer(rado.change(|s| {
+                s.row(&a.key).map(|_| s.set_hidden(&a.key, true).map_err(|_| "Changed, but not saved: Rado couldn't save the hidden list".to_string()))
+            })),
+        },
         _ => Response::error(404, "not found"),
     }
+}
+
+fn body<T: serde::de::DeserializeOwned>(request: &Request) -> Result<T, Response> {
+    serde_json::from_slice(&request.body).map_err(|e| Response::error(400, &format!("bad request: {e}")))
+}
+
+/// Opens the links `links` finds for the request's row: found in the same read as the row, opened after it.
+fn on_row(rado: &impl Rado, request: &Request, links: impl FnOnce(&Session, ReviewRow) -> Result<Vec<String>, String>) -> Response {
+    let action = match body::<RowAction>(request) {
+        Ok(action) => action,
+        Err(response) => return response,
+    };
+    let found = rado.read(|s| s.row(&action.key).map(|row| links(s, row)));
+    answer(found.map(|urls| urls.and_then(|urls| rado.open(urls))))
+}
+
+/// 410 when the row is gone, so the device reloads; 409 with Rado's text when the action failed.
+fn answer(outcome: Result<Result<(), String>, String>) -> Response {
+    match outcome {
+        Err(e) => Response::error(410, &e),
+        Ok(Err(e)) => Response::error(409, &e),
+        Ok(Ok(())) => Response::empty(204),
+    }
+}
+
+/// Every linked draft among the row's PRs; without one, the session's reason.
+fn draft_urls(s: &Session, row: ReviewRow) -> Result<Vec<String>, String> {
+    let found: Vec<Result<String, String>> = row.members.iter().map(|m| s.draft_url(m.id)).collect();
+    let urls: Vec<String> = found.iter().filter_map(|r| r.clone().ok()).collect();
+    if urls.is_empty() {
+        return Err(found.into_iter().find_map(Result::err).unwrap_or_default());
+    }
+    Ok(urls)
 }
 
 /// Compares in time that doesn't depend on where the strings differ.
@@ -182,7 +252,8 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Reads one request's headers; the API takes no body.
+/// Reads one whole request: headers, then `Content-Length` bytes of body. Answering before the client finished
+/// sending makes Windows reset the connection, and the device sees "connection reset by peer".
 async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request, Response> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -197,19 +268,34 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request, 
         }
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut parsed = httparse::Request::new(&mut headers);
-        match parsed.parse(&buf) {
-            Ok(httparse::Status::Complete(_)) => {}
+        let head = match parsed.parse(&buf) {
+            Ok(httparse::Status::Complete(head)) => head,
             Ok(httparse::Status::Partial) => continue,
             Err(e) => return Err(Response::error(400, &format!("bad request: {e}"))),
-        }
+        };
         let header = |name: &str| {
             parsed.headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| String::from_utf8_lossy(h.value).trim().to_string())
         };
+        if header("Transfer-Encoding").is_some() {
+            return Err(Response::error(400, "send a Content-Length instead of Transfer-Encoding"));
+        }
+        let length = match header("Content-Length") {
+            None => 0,
+            Some(n) => n.parse::<usize>().map_err(|_| Response::error(400, "bad Content-Length"))?,
+        };
+        // `head` is within `buf`, which is at most MAX_REQUEST long, so this can't underflow.
+        if length > MAX_REQUEST - head {
+            return Err(Response::error(413, "request too large"));
+        }
+        if buf.len() < head + length {
+            continue;
+        }
         return Ok(Request {
             method: parsed.method.unwrap_or_default().to_string(),
             path: parsed.path.unwrap_or_default().to_string(),
             authorization: header("Authorization"),
             if_none_match: header("If-None-Match"),
+            body: buf[head..head + length].to_vec(),
         });
     }
 }
@@ -217,10 +303,13 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request, 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
         413 => "Content Too Large",
         _ => "Internal Server Error",
     }
@@ -512,12 +601,24 @@ mod tests {
 
     struct Fake {
         session: Mutex<Session>,
+        opened: Mutex<Vec<String>>,
         _dir: TempDir,
     }
 
     impl Rado for Arc<Fake> {
         fn read<T>(&self, f: impl FnOnce(&Session) -> T) -> T {
             f(&self.session.lock().unwrap())
+        }
+
+        fn change<T>(&self, f: impl FnOnce(&mut Session) -> T) -> T {
+            f(&mut self.session.lock().unwrap())
+        }
+
+        /// The app's `open` waits on the main thread, which takes the session's lock.
+        fn open(&self, urls: Vec<String>) -> Result<(), String> {
+            assert!(self.session.try_lock().is_ok(), "opened while holding the session's lock");
+            self.opened.lock().unwrap().extend(urls);
+            Ok(())
         }
     }
 
@@ -554,8 +655,8 @@ mod tests {
         }
     }
 
-    /// Review `pr:1` (urgent, a draft with its link); hidden `pr:8`; re-review `pr:4`; an aggregate of a review and a
-    /// PR of mine with a draft that has none; my `pr:6` (older, needs work) and `pr:7` (newer); approved `pr:9`.
+    /// Review `pr:1` (urgent, ticket ABC-12, a linked draft); hidden `pr:8`; re-review `pr:4`; an aggregate of a
+    /// review and a PR of mine with an unlinked draft; my `pr:6` (older, needs work) and `pr:7` (newer); approved `pr:9`.
     fn fake(name: &str) -> Arc<Fake> {
         use Provider::{Ado, GitHub};
         use ReviewState::*;
@@ -569,17 +670,26 @@ mod tests {
             item(7, Ado, "api", "feature/new", Mine, 30, 5),
             item(9, GitHub, "web", "feature/done", Approved, 20, 72),
         ];
+        let urls = items.iter().map(|i| (i.id, format!("https://example.test/pr/{}", i.id))).collect();
         let drafts = HashMap::from([(1, Some("https://drafts.example.test/1".to_string())), (3, None)]);
-        let (session, dir) = crate::session::tests::listing(&format!("ink-{name}"), items, drafts, refreshed());
-        Arc::new(Fake { session: Mutex::new(session), _dir: dir })
+        let (session, dir) = crate::session::tests::listing(&format!("ink-{name}"), items, urls, drafts, refreshed());
+        Arc::new(Fake { session: Mutex::new(session), opened: Mutex::new(Vec::new()), _dir: dir })
     }
 
     fn request(method: &str, path: &str) -> Request {
-        Request { method: method.into(), path: path.into(), authorization: Some(format!("Bearer {TOKEN}")), if_none_match: None }
+        Request { method: method.into(), path: path.into(), authorization: Some(format!("Bearer {TOKEN}")), if_none_match: None, body: Vec::new() }
+    }
+
+    fn post(path: &str, body: Value) -> Request {
+        Request { body: body.to_string().into_bytes(), ..request("POST", path) }
     }
 
     fn send(rado: &Arc<Fake>, request: &Request) -> Response {
         handle(rado, Some(TOKEN), request)
+    }
+
+    fn opened(rado: &Arc<Fake>) -> Vec<String> {
+        rado.opened.lock().unwrap().clone()
     }
 
     fn get_list(rado: &Arc<Fake>) -> Value {
@@ -619,10 +729,14 @@ mod tests {
         assert_eq!((&list["lastRefreshed"], &list["error"]), (&json!("2026-11-25T09:30:00Z"), &Value::Null));
         assert_eq!(
             row(&list, "pr:1"),
-            &json!({ "key": "pr:1", "tab": "needsReview", "tier": "urgent", "title": "Change 1", "ageHours": 30, "waiting": true, "draft": {} })
+            &json!({
+                "key": "pr:1", "tab": "needsReview", "tier": "urgent", "title": "Change 1", "ticket": "ABC-12", "ageHours": 30,
+                "waiting": true, "holdsMine": false, "draft": { "linked": true }
+            })
         );
-        assert_eq!(row(&list, "branch:GitHub:feature/shared")["draft"], json!({}), "an unlinked draft counts too");
-        assert_eq!(row(&list, "pr:4")["draft"], Value::Null);
+        let shared = row(&list, "branch:GitHub:feature/shared");
+        assert_eq!((&shared["holdsMine"], &shared["draft"]), (&json!(true), &json!({ "linked": false })), "an unlinked draft counts too");
+        assert_eq!((&row(&list, "pr:4")["draft"], &row(&list, "pr:4")["ticket"]), (&Value::Null, &Value::Null));
         assert_eq!(row(&list, "pr:8")["tier"], "low", "hidden rows are drawn low, as in the list window");
     }
 
@@ -657,21 +771,95 @@ mod tests {
         let bearer = format!("Bearer {TOKEN}");
         let attempts = [(Some(TOKEN), None), (Some(TOKEN), Some("Bearer wrong")), (Some(TOKEN), Some(TOKEN)), (None, Some(bearer.as_str())), (None, Some("Bearer "))];
         for (token, header) in attempts {
-            for (method, path) in [("GET", "/v1/list"), ("POST", "/v1/refresh"), ("GET", "/elsewhere")] {
-                let req = Request { authorization: header.map(String::from), ..request(method, path) };
-                let response = handle(&rado, token, &req);
-                assert_eq!((response.status, response.body.as_deref()), (401, unauthorized), "{method} {path} with {header:?}");
+            for path in ["/v1/list", "/v1/refresh", "/v1/open", "/v1/ticket", "/v1/draft", "/v1/hide", "/elsewhere"] {
+                for method in ["GET", "POST"] {
+                    let req = Request { authorization: header.map(String::from), ..post(path, json!({ "key": "pr:4" })) }.with_method(method);
+                    let response = handle(&rado, token, &req);
+                    assert_eq!((response.status, response.body.as_deref()), (401, unauthorized), "{method} {path} with {header:?}");
+                }
             }
         }
+        assert!(opened(&rado).is_empty());
+        assert_eq!(row(&get_list(&rado), "pr:4")["tab"], "reReview");
+        assert!(!rado.change(|s| s.take_wake()), "no refresh asked");
     }
 
     #[test]
-    fn anythingButGetList_isNotFound_soTheDeviceChangesNothing() {
-        let rado = fake("read-only");
-        for (method, path) in [("POST", "/v1/refresh"), ("POST", "/v1/open"), ("POST", "/v1/ticket"), ("POST", "/v1/draft"), ("POST", "/v1/hidden"), ("POST", "/v1/list"), ("GET", "/v2/list")] {
-            assert_eq!(send(&rado, &request(method, path)).status, 404, "{method} {path}");
+    fn open_opensTheRowsLinksTaggedForTheExtension() {
+        let rado = fake("open");
+        assert_eq!(send(&rado, &post("/v1/open", json!({ "key": "branch:GitHub:feature/shared" }))).status, 204);
+        assert_eq!(opened(&rado), ["https://example.test/pr/2#rado=feature%2Fshared&group", "https://example.test/pr/3#rado=feature%2Fshared&group"]);
+    }
+
+    #[test]
+    fn ticketAndDraft_openTheirLinks_orAnswerWithRadosReason() {
+        let rado = fake("ticket-draft");
+        assert_eq!(send(&rado, &post("/v1/ticket", json!({ "key": "pr:1" }))).status, 204);
+        assert_eq!(send(&rado, &post("/v1/draft", json!({ "key": "pr:1" }))).status, 204);
+        assert_eq!(opened(&rado), ["https://acme.atlassian.net/browse/ABC-12", "https://drafts.example.test/1"]);
+
+        let no_ticket = send(&rado, &post("/v1/ticket", json!({ "key": "pr:4" })));
+        assert_eq!((no_ticket.status, no_ticket.body.as_deref()), (409, Some(r#"{"error":"That row's branch names no ticket"}"#)));
+        let unlinked = send(&rado, &post("/v1/draft", json!({ "key": "branch:GitHub:feature/shared" })));
+        assert_eq!((unlinked.status, unlinked.body.as_deref()), (409, Some(r#"{"error":"That PR has no linked draft now; refresh the list"}"#)));
+        assert_eq!(opened(&rado).len(), 2);
+    }
+
+    #[test]
+    fn hide_takesTheRowOffWhatWaits_intoHidden() {
+        let rado = fake("hide");
+        assert_eq!(send(&rado, &post("/v1/hide", json!({ "key": "pr:4" }))).status, 204);
+        let list = get_list(&rado);
+        assert_eq!((&row(&list, "pr:4")["tab"], &row(&list, "pr:4")["waiting"]), (&json!("hidden"), &json!(false)));
+        assert_eq!(list["counts"]["reviews"], 2);
+    }
+
+    #[test]
+    fn hide_changedButNotSaved_saysSoWithoutTheLaptopsPaths() {
+        let rado = fake("unsaved");
+        // A file where the workspace folders go makes saving the hidden list fail.
+        std::fs::write(rado._dir.0.join("workspaces"), "").unwrap();
+        let response = send(&rado, &post("/v1/hide", json!({ "key": "pr:4" })));
+        let expected = Some(r#"{"error":"Changed, but not saved: Rado couldn't save the hidden list"}"#);
+        assert_eq!((response.status, response.body.as_deref()), (409, expected));
+        assert_eq!(row(&get_list(&rado), "pr:4")["tab"], "hidden");
+    }
+
+    #[test]
+    fn rowActions_unknownRow_isGoneWithRadosText_andDoNothing() {
+        let rado = fake("gone");
+        for path in ["/v1/open", "/v1/ticket", "/v1/draft", "/v1/hide"] {
+            let response = send(&rado, &post(path, json!({ "key": "pr:999" })));
+            assert_eq!((response.status, response.body.as_deref()), (410, Some(r#"{"error":"That row is gone; refresh the list"}"#)), "{path}");
+        }
+        assert!(opened(&rado).is_empty());
+        assert_eq!(get_list(&rado)["counts"], json!({ "reviews": 3, "mine": 1 }));
+    }
+
+    #[test]
+    fn refresh_asksTheSessionForAPollNow() {
+        let rado = fake("refresh");
+        assert_eq!(send(&rado, &request("POST", "/v1/refresh")), Response { status: 204, etag: None, body: None });
+        assert!(rado.change(|s| s.take_wake()));
+    }
+
+    #[test]
+    fn badBodyOrUnknownRoute_isRefused() {
+        let rado = fake("bad");
+        assert_eq!(send(&rado, &post("/v1/hide", json!({ "row": "pr:4" }))).status, 400);
+        assert_eq!(send(&rado, &request("POST", "/v1/open")).status, 400, "no body");
+        for (method, path) in [("POST", "/v1/hidden"), ("GET", "/v1/open"), ("GET", "/v1/refresh"), ("POST", "/v1/list"), ("GET", "/v2/list")] {
+            assert_eq!(send(&rado, &post(path, json!({ "key": "pr:4", "hidden": false })).with_method(method)).status, 404, "{method} {path}");
         }
         assert_eq!(send(&rado, &request("GET", "/v1/list?x=1")).status, 200);
+        assert!(opened(&rado).is_empty());
+        assert_eq!(row(&get_list(&rado), "pr:8")["tab"], "hidden", "nothing shows a hidden row");
+    }
+
+    impl Request {
+        fn with_method(self, method: &str) -> Self {
+            Request { method: method.into(), ..self }
+        }
     }
 
     /// The contract with the device: ink-core parses this file.
@@ -692,13 +880,30 @@ mod tests {
         let request = read(b"GET /v1/list HTTP/1.1\r\nauthorization: Bearer t\r\nIf-None-Match: \"e1\"\r\n\r\n").await.unwrap();
         let read = (request.method.as_str(), request.path.as_str(), request.authorization.as_deref(), request.if_none_match.as_deref());
         assert_eq!(read, ("GET", "/v1/list", Some("Bearer t"), Some("\"e1\"")));
+        assert!(request.body.is_empty());
     }
 
     #[tokio::test]
-    async fn readRequest_refusesWhatItCantRead_withoutPanicking() {
+    async fn readRequest_readsTheBodyItsLengthNames() {
+        let request = read(b"POST /v1/hide HTTP/1.1\r\nContent-Length: 4\r\n\r\nbodyEXTRA").await.unwrap();
+        assert_eq!((request.path.as_str(), &request.body[..]), ("/v1/hide", &b"body"[..]));
+    }
+
+    #[tokio::test]
+    async fn readRequest_refusesWhatItCantReadWhole_withoutPanicking() {
         let huge = format!("GET / HTTP/1.1\r\nX: {}\r\n", "a".repeat(MAX_REQUEST));
-        assert_eq!(read(huge.as_bytes()).await.err(), Some(413));
-        assert_eq!(read(b"GET / HTTP/1.1\r\n").await.err(), Some(400), "cut off");
+        let cases: [(&[u8], u16); 7] = [
+            (b"POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n", 400),
+            (b"POST / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n", 413),
+            (b"POST / HTTP/1.1\r\nContent-Length: 20000\r\n\r\n", 413),
+            (b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort", 400),
+            (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+            (b"GET / HTTP/1.1\r\n", 400),
+            (huge.as_bytes(), 413),
+        ];
+        for (bytes, status) in cases {
+            assert_eq!(read(bytes).await.err(), Some(status), "{}", String::from_utf8_lossy(&bytes[..40.min(bytes.len())]));
+        }
         assert!(read(b"GET /\xff\xfe HTTP/1.1\r\n\r\n").await.is_err());
     }
 

@@ -1,8 +1,8 @@
 # rado-ink
 
-Rado's "what waits on me" on a PocketBook Era Color (firmware 6.10). The app only reads: it shows the active workspace of the Rado on your laptop and changes nothing there. Pairing on the laptop side is in [docs/pocketbook.md](../docs/pocketbook.md).
+Rado's "what waits on me" on a PocketBook Era Color (firmware 6.10). It shows the active workspace of the Rado on your laptop, and a tap on an item opens it on the laptop or hides it there. Pairing on the laptop side is in [docs/pocketbook.md](../docs/pocketbook.md).
 
-- `core/`: the host-testable part (config, list parsing, the page's model, retry timing).
+- `core/`: the host-testable part (config, the API, the page's model with its action flow, retry timing).
 - `app/`: the InkView and Slint shell; with the `preview` feature, a desktop window instead.
 
 ## Build
@@ -26,7 +26,7 @@ The built app links Slint under GPL-3.0, so it is GPL-3.0 as a whole; the crates
 
 ## How it works
 
-The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers with a list, and after 5, 10, 20, 40 and then every 60 s while it doesn't (no answer, or an error). The page redraws only when what it shows changes.
+The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers with a list, and after 5, 10, 20, 40 and then every 60 s while it doesn't (no answer, or an error). An action goes to Rado as soon as it is tapped, and the list is asked for again right after a hide, or an action that found its item gone. The page redraws only when what it shows changes.
 
 **Screens:**
 
@@ -38,14 +38,25 @@ The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answer
 
 **The list page**, top to bottom:
 
-1. The workspace name, "updated HH:MM" (Rado's last refresh) and **Exit**.
-2. Banners: "Offline, list from HH:MM" once Rado stops answering, or "`<Rado's error>` · list from HH:MM" when it answers with an error (the last list stays either way), and Rado's source error.
+1. The workspace name, "updated HH:MM" (Rado's last refresh), **Refresh** (Rado polls now) and **Exit**.
+2. Banners: an action's progress ("Sending to Rado…") and then its outcome for 10 s, "Offline, list from HH:MM" once Rado stops answering, or "`<Rado's error>` · list from HH:MM" when it answers with an error (the last list stays either way), and Rado's source error.
 3. The bubble: how many reviews wait on me, with a mood line. Green at 0 ("All clear!" when nothing waits at all), blue at 1–3, orange at 4–27, red from 28 ("Review avalanche!" from 40, where the laptop's counter turns full red). The bands are in `core/src/model.rs`.
 4. Chips: *N urgent* (red), *N new* (teal), *N yours* (amber).
 5. Tier dots, one per waiting review: red urgent, blue normal, grey low; past 30, "+N".
 6. A hint: "Tap here to mark them seen" while something is new. **Tapping the bubble area marks everything seen**; with nothing new it says "Nothing new" for 3 s.
 7. Waiting items, reviews first and then mine, ten per page: title, tags (URGENT, NEW, RE-REVIEW, YOURS, DRAFT) and age (`<1h`, `5h`, `3d`). Low-tier titles are grey; new and urgent ones bold.
 8. With more than one page, ‹ and › at the bottom change page, as do the arrow and page keys (the device's page-turn keys are untested).
+
+**Tapping an item** opens its actions, full screen with large buttons; each runs in Rado on the laptop:
+
+| Action | When | Says when done |
+|---|---|---|
+| Open on laptop | always | Opened on laptop: every PR of the item, in the browser chosen in Rado, with the tab-group tag |
+| Ticket | the branch names a ticket | Ticket opened on laptop |
+| Draft | an agent's draft has a link | Draft opened on laptop |
+| Not mine / Hide | Hide when the item holds a PR of mine | Marked not mine / Hidden; the item leaves the page as it leaves the counter |
+
+**Cancel**, or a tap beside the buttons, closes them. One action runs at a time. A failure shows Rado's own text, or "Couldn't reach Rado". When the item is gone from Rado's list, the page reloads instead.
 
 **NEW:** everything on the first list after the app starts counts as seen. An item that starts waiting later, comes back, or moves to Re-review is NEW until the bubble is tapped. Seen marks live in memory only, so restarting the app marks everything seen.
 
