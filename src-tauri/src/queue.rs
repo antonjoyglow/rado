@@ -2,6 +2,7 @@
 //! serde_json, chrono and indexmap, so the server can include it without Tauri.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -226,12 +227,18 @@ pub fn without_bom(bytes: &[u8]) -> &[u8] {
 }
 
 /// Writes to a temporary file and renames it over the target, so a reader never sees half a file. The temporary name
-/// is unique to this write, so writers in other processes or threads don't collide on it.
+/// is unique to this write, so writers in other processes or threads don't collide on it. It is synced before the
+/// rename, so after a power cut the file holds the old contents or the new, never an empty file.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let temp = path.with_extension(format!("json.{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path)).map_err(|e| {
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    };
+    write().and_then(|()| std::fs::rename(&temp, path)).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         format!("{}: {e}", path.display())
     })
