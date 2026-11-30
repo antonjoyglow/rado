@@ -972,7 +972,7 @@ pub(crate) mod tests {
     ) -> (Session, TempDir) {
         let Fixture { mut s, dir, .. } = two_workspaces(name);
         s.settings.workspaces[0].name = "Acme".into();
-        s.settings.workspaces[0].tracker = Tracker::Jira { site: "acme.atlassian.net".into(), keys: Vec::new() };
+        s.settings.workspaces[0].tracker = Tracker::Jira { site: "acme.atlassian.net".into(), keys: vec!["ABC".into()] };
         s.ws.hidden = items.iter().filter(|i| i.hidden).map(|i| i.id).collect();
         s.ws.items = items;
         s.ws.urls = urls;
