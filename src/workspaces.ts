@@ -282,7 +282,7 @@ export function workspacesPanel(first: Snapshot, notes: Notes): { element: HTMLE
       onchange: () => { keys = parseList(keysField.value); saveTracker(n.keys); },
     });
     const keysLabel = h("label", {}, caption("Team keys (comma-separated)", n.keys), keysField,
-      h("span", { class: "hint" }, "Set these to stop chips on branches like sprint-3"));
+      h("span", { class: "hint" }, "Ticket chips show only for these keys"));
     const trackerChips = TRACKERS.map((t) => h("button", {
       type: "button",
       class: "chip",
