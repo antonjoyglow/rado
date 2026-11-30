@@ -23,11 +23,15 @@ struct WorkspaceState {
     urls: HashMap<i64, String>,
     /// Each listed PR's head commit, which a draft mark must match.
     commits: HashMap<i64, String>,
-    /// Each listed PR's head commit when its threads last loaded: an approved or hidden Azure DevOps PR is settled there.
+    /// Each listed PR's head commit when its threads last loaded: a hidden Azure DevOps PR is settled there.
     threads_at: HashMap<i64, String>,
     /// The listed PRs an agent drafted at their head commit, with the draft's link; read at each poll.
     agent_drafts: HashMap<i64, Option<String>>,
     memory: VoteMemory,
+    /// `memory` as last saved, so an unchanged poll doesn't rewrite votes.json and a failed save is tried again.
+    saved_memory: VoteMemory,
+    /// Why the queue couldn't be written; apart from `error`, which each poll rebuilds before the queue is written.
+    queue_error: Option<String>,
     hidden: HashSet<i64>,
     /// The organization `memory` and the Azure DevOps hidden PRs belong to, once one answered in this run: ahead of
     /// the saved record while saving it fails.
@@ -86,6 +90,13 @@ impl Backoff {
     }
 }
 
+const DEVICE_REFRESH_GAP: chrono::Duration = chrono::Duration::seconds(30);
+
+/// A failed save for the status line; `error` names the file.
+fn not_saved(error: &str) -> String {
+    format!("Couldn't save {error}")
+}
+
 /// `at` as the user's local `hh:mm`, with "tomorrow" when it isn't today (a wait is at most a day).
 fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let (at, now) = (at.with_timezone(&chrono::Local), now.with_timezone(&chrono::Local));
@@ -96,8 +107,10 @@ fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 impl WorkspaceState {
     fn load(store: &Store, id: &str) -> Self {
         let hidden = store.hidden(id);
+        let memory = store.memory(id);
         Self {
-            memory: store.memory(id),
+            saved_memory: memory.clone(),
+            memory,
             hidden: hidden.keys().copied().collect(),
             hidden_source: hidden.into_iter().filter_map(|(id, source)| Some((id, source?))).collect(),
             ..Self::default()
@@ -172,20 +185,23 @@ pub struct Ticket {
     pub generation: u64,
     pub pat: Result<Option<String>, String>,
     pub github_token: Result<Option<String>, String>,
-    /// Approved or hidden Azure DevOps PRs whose threads are already known, by the head commit they were seen at:
-    /// their threads only matter for the row's comment count and activity, so they load again after a push.
+    /// Hidden Azure DevOps PRs whose threads are already known, by the head commit they were seen at: their threads
+    /// only matter for the row's comment count and activity, so they load again after a push. An approved PR's threads
+    /// load every poll, since a mention there waits on me.
     pub settled: HashMap<i64, String>,
     /// Sources waiting out a backoff: not asked this poll.
     pub held: HashSet<Provider>,
 }
 
-/// What a filed poll asks the app to show.
+/// What a filed poll asks the app to show, and the queue it asks the app to write.
 #[derive(Default)]
 pub struct Outcome {
     /// Newly waiting on me since the workspace's last poll.
     pub fresh: Vec<ReviewItem>,
     /// Whether to raise a notification for `fresh`, per the settings.
     pub notify: bool,
+    /// Written after the state lock is released, since it is written on every poll; `queue_saved` takes the result.
+    pub queue: Option<store::QueueWrite>,
 }
 
 /// What a general settings save changed that only the app's windows can act on.
@@ -218,6 +234,8 @@ pub struct Session {
     generation: u64,
     /// Set when the poller must run now rather than at its next interval; drained by `take_wake`.
     wake: bool,
+    /// When the last poll that got a ticket started.
+    poll_started: Option<DateTime<Utc>>,
 }
 
 /// A token that couldn't be read counts as saved: its source then fails with the read error instead of turning off,
@@ -241,7 +259,8 @@ impl Session {
             })
             .collect();
         let ws = WorkspaceState::load(&store, &loaded.settings.active_workspace);
-        let session = Self { store, settings: loaded.settings, ws, parked: HashMap::new(), saved, polling: false, generation: 0, wake: false };
+        let session =
+            Self { store, settings: loaded.settings, ws, parked: HashMap::new(), saved, polling: false, generation: 0, wake: false, poll_started: None };
         (session, loaded.warning)
     }
 
@@ -251,6 +270,10 @@ impl Session {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.store.data_dir()
     }
 
     /// True once after any change that needs a poll now.
@@ -266,7 +289,7 @@ impl Session {
             items,
             last_refreshed: self.ws.last_refreshed,
             polling: self.polling,
-            error: self.ws.error.clone(),
+            error: [&self.ws.error, &self.ws.queue_error].into_iter().flatten().cloned().reduce(|a, b| format!("{a} · {b}")),
             has_pat: saved.pat,
             has_github_token: saved.github_token,
             settings: self.settings.clone(),
@@ -354,17 +377,19 @@ impl Session {
             ws.related.clear();
             ws.source_refreshed.clear();
             ws.last_refreshed = None;
+            ws.queue_error = None;
             // Without the file the MCP server says to add a token, rather than reporting an empty queue.
             let _ = self.store.remove_queue(&workspace.id);
             ws.error = Some("Add an Azure DevOps PAT or a GitHub token to this workspace in settings".into());
             return None;
         }
         self.polling = true;
+        self.poll_started = Some(now);
         let settled = self
             .ws
             .items
             .iter()
-            .filter(|i| i.provider == Provider::Ado && (i.hidden || i.state == score::ReviewState::Approved) && i.comments.is_some())
+            .filter(|i| i.provider == Provider::Ado && i.hidden && i.comments.is_some())
             .filter_map(|i| Some((i.id, self.ws.threads_at.get(&i.id)?.clone())))
             .collect();
         // The slack lets the poll that wakes for a next try make it even if the clock moved back a little; a rate
@@ -388,31 +413,61 @@ impl Session {
         self.wake = true;
     }
 
+    /// `refresh` for the PocketBook, except within `DEVICE_REFRESH_GAP` of a poll's start: anyone who reads the
+    /// device's token off the Wi-Fi could otherwise make Rado poll back to back.
+    pub fn refresh_from_device(&mut self, now: DateTime<Utc>) {
+        let just_polled = self.poll_started.is_some_and(|at| at <= now && now - at < DEVICE_REFRESH_GAP);
+        if !just_polled {
+            self.refresh(now);
+        }
+    }
+
     /// The earliest next try of a failing source of the active workspace, so the poller can wake for it.
     pub fn next_try(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         self.ws.backoff.values().map(|b| b.until).filter(|at| *at > now).min()
     }
 
-    /// Files a poll's result under the active workspace and saves what it changed. Nothing happens when the poll is
-    /// stale: a switch, a new token or a changed source since `generation` was handed out.
+    /// Files a poll's result under the active workspace and saves what it changed, except the queue, which the
+    /// outcome carries. Nothing happens when the poll is stale: a switch, a new token or a changed source since
+    /// `generation` was handed out. A failed save is named in the status line.
     pub fn apply_poll(&mut self, generation: u64, ado: Poll<ado::Fetched>, github: Poll<github::Fetched>, now: DateTime<Utc>) -> Outcome {
         let Some(applied) = self.file_poll(generation, ado, github, now) else { return Outcome::default() };
         let id = &self.settings.active_workspace;
-        let mut saved = true;
-        if let Some(memory) = &applied.memory {
-            saved &= self.store.save_memory(id, memory).is_ok();
+        let mut failed = Vec::new();
+        if let Some(memory) = applied.memory {
+            match self.store.save_memory(id, &memory) {
+                Ok(()) => self.ws.saved_memory = memory,
+                Err(e) => failed.push(e),
+            }
         }
-        if let Some(hidden) = &applied.hidden {
-            saved &= self.store.save_hidden(id, hidden).is_ok();
-        }
-        if let Some(queue) = &applied.queue {
-            let _ = self.store.save_queue(id, queue);
+        if let Some(hidden) = &applied.hidden
+            && let Err(e) = self.store.save_hidden(id, hidden)
+        {
+            failed.push(e);
         }
         // Only after the files it vouches for: otherwise the old organization's votes would pass for the new one's.
-        if let Some(organization) = applied.organization.as_ref().filter(|_| saved) {
-            let _ = self.store.save_vote_organization(id, organization);
+        if let Some(organization) = applied.organization.as_ref().filter(|_| failed.is_empty())
+            && let Err(e) = self.store.save_vote_organization(id, organization)
+        {
+            failed.push(e);
         }
-        applied.outcome
+        let mut outcome = applied.outcome;
+        if let Some(queue) = applied.queue {
+            match self.store.queue_write(id, queue) {
+                Ok(write) => outcome.queue = Some(write),
+                Err(e) => self.ws.queue_error = Some(not_saved(&e)),
+            }
+        }
+        let ws = &mut self.ws;
+        ws.error = ws.error.take().into_iter().chain(failed.iter().map(|e| not_saved(e))).reduce(|a, b| format!("{a} · {b}"));
+        outcome
+    }
+
+    /// Takes the result of writing the queue of the poll filed at `generation`; ignored once that poll is stale.
+    pub fn queue_saved(&mut self, generation: u64, saved: Result<(), String>) {
+        if self.generation == generation {
+            self.ws.queue_error = saved.err().map(|e| not_saved(&e));
+        }
     }
 
     fn file_poll(&mut self, generation: u64, ado: Poll<ado::Fetched>, github: Poll<github::Fetched>, now: DateTime<Utc>) -> Option<Applied> {
@@ -426,7 +481,8 @@ impl Session {
         let ws = &mut self.ws;
         // Only an organization that answers replaces the old one's votes and hidden PRs, so a typo corrected before it
         // answers loses nothing. With no record (files from 0.10.0, or an organization edited outside Rado) they are
-        // the current organization's. While the record can't be read, the answer counts as failed.
+        // the current organization's; a damaged record names an unknown one. While the record can't be read, the
+        // answer counts as failed.
         let mut forget = false;
         let ado = match ado {
             Poll::Fresh(fetched) => match self.store.vote_organization(&self.settings.active_workspace) {
@@ -459,6 +515,7 @@ impl Session {
         let mut fresh_sources = Vec::new();
         // Sources whose full list is in hand (fresh without a warning), and sources with no token saved.
         let mut answered: HashSet<Provider> = HashSet::new();
+        let mut open: HashSet<i64> = HashSet::new();
         let mut off: HashSet<Provider> = HashSet::new();
         let mut refs = HashMap::new();
         let mut missing = Vec::new();
@@ -507,15 +564,17 @@ impl Session {
                     fresh_sources.push((provider, poll.warning.is_some()));
                     match poll.warning {
                         Some(warning) => errors.push(warning),
+                        None if poll.capped => {}
                         None => {
                             answered.insert(provider);
                         }
                     }
+                    open.extend(&poll.open);
                     if poll.queue_partial {
                         missing.push(export::source_name(provider).to_string());
                     }
                     // Only Azure DevOps keeps a vote memory; its digest has just updated it.
-                    if provider == Provider::Ado {
+                    if provider == Provider::Ado && ws.memory != ws.saved_memory {
                         applied.memory = Some(ws.memory.clone());
                     }
                     score::attach_threads(&mut poll.items, &poll.threads, &previous(provider), now);
@@ -541,7 +600,14 @@ impl Session {
         items.sort_by(|a, b| b.score.cmp(&a.score).then(b.age_hours.cmp(&a.age_hours)));
         ws.items = items;
         ws.urls = urls;
-        ws.agent_drafts = self.store.agent_drafts(&self.settings.active_workspace, &commits);
+        let heads = commits
+            .iter()
+            .map(|(id, commit)| {
+                let mentioned = ws.items.iter().find(|i| i.id == *id).and_then(|i| i.mention.as_ref()).map(|m| m.at);
+                (*id, (commit.clone(), mentioned))
+            })
+            .collect();
+        ws.agent_drafts = self.store.agent_drafts(&self.settings.active_workspace, &heads);
         ws.commits = commits;
         ws.threads_at = threads_at;
         self.polling = false;
@@ -555,7 +621,7 @@ impl Session {
         if fresh_sources.is_empty() {
             return Some(applied);
         }
-        let pruned = prune_hidden(ws, &answered, &off);
+        let pruned = prune_hidden(ws, &answered, &open, &off);
         // After pruning, which learns the source of each listed one: the old organization's would hide the new one's.
         if forget {
             ws.hidden_source.retain(|_, source| *source == Provider::GitHub);
@@ -721,7 +787,9 @@ impl Session {
         if org_changed {
             let recorded = self.store.vote_organization(&id).map_err(|e| format!("Not saved: {e}"))?;
             let owner = self.state_of(&id).and_then(|s| s.organization.clone()).or_else(|| recorded.clone()).unwrap_or(old_org);
-            if !recorded.is_some_and(|r| r.eq_ignore_ascii_case(&owner)) {
+            // No organization owns them (none was set, or a damaged settings.json lost it): recording "" would make the
+            // first answer forget them, though it may come from the organization they belong to.
+            if !owner.is_empty() && !recorded.is_some_and(|r| r.eq_ignore_ascii_case(&owner)) {
                 self.store.save_vote_organization(&id, &owner).map_err(|e| format!("Not saved: {e}"))?;
             }
         }
@@ -733,7 +801,7 @@ impl Session {
                 state.backoff.remove(&Provider::Ado);
                 // PR ids repeat across organizations: a PR in the new one must not carry these threads.
                 for item in state.items.iter_mut().filter(|i| i.provider == Provider::Ado) {
-                    (item.comments, item.updated_at) = (None, None);
+                    (item.comments, item.updated_at, item.mention) = (None, None, None);
                 }
                 state.threads_at.clear();
             }
@@ -798,10 +866,10 @@ fn next_baseline(baseline: Option<&HashSet<i64>>, listed: &[&ReviewItem], partia
     (waiting, new)
 }
 
-/// Drops hidden PRs that closed: ones no longer listed by their source's full answer. A source that is off never
-/// answered, so its hidden PRs wait for it. A PR with no known source (hidden before sources were saved) goes once
+/// Drops hidden PRs that closed: ones their source's full answer neither listed nor fetched (`open`). A source that is
+/// off never answered, so its hidden PRs wait for it. A PR with no known source (hidden before sources were saved) goes once
 /// every source either answered or is off. True when the saved files must change.
-fn prune_hidden(ws: &mut WorkspaceState, answered: &HashSet<Provider>, off: &HashSet<Provider>) -> bool {
+fn prune_hidden(ws: &mut WorkspaceState, answered: &HashSet<Provider>, open: &HashSet<i64>, off: &HashSet<Provider>) -> bool {
     let mut changed = false;
     for item in ws.items.iter().filter(|i| ws.hidden.contains(&i.id)) {
         changed |= ws.hidden_source.insert(item.id, item.provider) != Some(item.provider);
@@ -809,7 +877,7 @@ fn prune_hidden(ws: &mut WorkspaceState, answered: &HashSet<Provider>, off: &Has
     let every = [Provider::Ado, Provider::GitHub].iter().all(|p| answered.contains(p) || off.contains(p));
     let before = ws.hidden.len();
     let (urls, sources) = (&ws.urls, &ws.hidden_source);
-    ws.hidden.retain(|id| urls.contains_key(id) || !sources.get(id).map_or(every, |p| answered.contains(p)));
+    ws.hidden.retain(|id| urls.contains_key(id) || open.contains(id) || !sources.get(id).map_or(every, |p| answered.contains(p)));
     let hidden = &ws.hidden;
     ws.hidden_source.retain(|id, _| hidden.contains(id));
     changed || ws.hidden.len() != before
@@ -922,26 +990,40 @@ pub(crate) mod tests {
             polling: false,
             generation: 0,
             wake: false,
+            poll_started: None,
         };
         Fixture { s, secrets, dir }
     }
 
-    /// A session whose active workspace, `Acme`, lists `items` as refreshed at `refreshed`, with the agent drafts
-    /// marked on them. The folder goes when the `TempDir` is dropped.
-    pub(crate) fn listing(name: &str, items: Vec<ReviewItem>, drafts: HashMap<i64, Option<String>>, refreshed: DateTime<Utc>) -> (Session, TempDir) {
+    /// A session whose active workspace, `Acme` with a Jira tracker, lists `items` as refreshed at `refreshed`, with
+    /// their links and the agent drafts marked on them. The folder goes when the `TempDir` is dropped.
+    pub(crate) fn listing(
+        name: &str,
+        items: Vec<ReviewItem>,
+        urls: HashMap<i64, String>,
+        drafts: HashMap<i64, Option<String>>,
+        refreshed: DateTime<Utc>,
+    ) -> (Session, TempDir) {
         let Fixture { mut s, dir, .. } = two_workspaces(name);
         s.settings.workspaces[0].name = "Acme".into();
+        s.settings.workspaces[0].tracker = Tracker::Jira { site: "acme.atlassian.net".into(), keys: vec!["ABC".into()] };
         s.ws.hidden = items.iter().filter(|i| i.hidden).map(|i| i.id).collect();
         s.ws.items = items;
+        s.ws.urls = urls;
         s.ws.agent_drafts = drafts;
         s.ws.last_refreshed = Some(refreshed);
         (s, dir)
     }
 
-    /// Files a GitHub poll listing `prs` at the current generation and returns the ids it would announce.
+    /// Files a GitHub poll listing `prs` at the current generation, writes its queue as the app does, and returns the
+    /// ids it would announce.
     fn poll(s: &mut Session, prs: &[i64]) -> HashSet<i64> {
         let generation = s.generation;
-        s.apply_poll(generation, Poll::Off, github(prs), Utc::now()).fresh.iter().map(|i| i.id).collect()
+        let outcome = s.apply_poll(generation, Poll::Off, github(prs), Utc::now());
+        if let Some(queue) = &outcome.queue {
+            s.queue_saved(generation, queue.save());
+        }
+        outcome.fresh.iter().map(|i| i.id).collect()
     }
 
     /// Files a poll at the current generation and returns what it would save.
@@ -1000,6 +1082,26 @@ pub(crate) mod tests {
         assert_eq!(drafts, [Some(group::AgentDraft { host: Some("d".into()) }), Some(group::AgentDraft { host: None }), None]);
         assert_eq!(s.draft_url(1), Ok("https://d/1".into()));
         assert!(s.draft_url(2).is_err() && s.draft_url(3).is_err());
+    }
+
+    #[test]
+    fn agentDrafts_reviewDraftedBeforeAMention_staysOnTheRowUntilTheReplyIsDrafted() {
+        let Fixture { mut s, dir, .. } = two_workspaces("agent-drafts-mention");
+        let ann = score::Mention { by: "Ann".into(), at: Utc::now() - chrono::Duration::hours(1) };
+        let mentioned = || {
+            let Poll::Fresh(mut fetched) = ado(vec![ado_pr(1, "b1", Some(10))]) else { unreachable!() };
+            fetched.threads = HashMap::from([(1, score::PrThreads { comments: score::CommentStats::default(), last_activity: None, mention: Some(ann.clone()) })]);
+            Poll::Fresh(fetched)
+        };
+        agent_files(&dir, &[(1, "sha1")], &[(1, "sha1", "https://d/review")]);
+
+        file(&mut s, mentioned(), Poll::Off);
+        assert_eq!(s.draft_url(1), Ok("https://d/review".into()));
+
+        let reply = queue::ReplyDraft { commit: "sha1".into(), mention: ann.at, url: Some("https://d/reply".into()) };
+        queue::write_json_atomic(&queue::workspace_dir(&dir.0, "a").join(queue::REPLY_DRAFTS_FILE), &queue::ReplyDrafts::from([(1, reply)])).unwrap();
+        file(&mut s, mentioned(), Poll::Off);
+        assert_eq!(s.draft_url(1), Ok("https://d/reply".into()));
     }
 
     #[test]
@@ -1302,6 +1404,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn refreshFromDevice_within30sOfAPollsStart_neitherWakesNorEndsABackoff() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("device-refresh");
+        let seconds = chrono::Duration::seconds;
+        file_github(&mut s, Poll::Failed("GitHub: network: offline".into()), t0());
+        file_github(&mut s, Poll::Failed("GitHub: network: offline".into()), t0());
+        let until = s.ws.backoff[&Provider::GitHub].until;
+        s.refresh_from_device(t0());
+        assert!(s.take_wake(), "no poll started yet");
+        s.ws.backoff.get_mut(&Provider::GitHub).unwrap().until = until;
+
+        s.begin_poll(t0() + minutes(1)).expect("a ticket");
+        s.refresh_from_device(t0() + minutes(1) + seconds(29));
+        assert_eq!((s.take_wake(), s.ws.backoff[&Provider::GitHub].until), (false, until));
+
+        s.refresh_from_device(t0() + minutes(1) + seconds(30));
+        assert_eq!((s.take_wake(), s.ws.backoff[&Provider::GitHub].until), (true, t0() + minutes(1) + seconds(30)));
+
+        s.refresh_from_device(t0());
+        assert!(s.take_wake(), "a clock that moved back doesn't lock the device out");
+    }
+
+    #[test]
     fn saveSecret_endsTheSourcesBackoff() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("backoff-token");
         file_github(&mut s, Poll::Failed("GitHub: token rejected (expired or revoked)".into()), t0());
@@ -1311,18 +1435,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn beginPoll_settlesApprovedAndHiddenAdoPrsWithKnownThreads_andTheirRowsKeepThem() {
+    fn file_mentionOnMyApprovedAdoPr_isAnnouncedOnceAndQueued_untilIReply() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("mention");
+        let polled = |mention: Option<score::Mention>| {
+            let Poll::Fresh(mut fetched) = ado(vec![ado_pr(1, "b1", Some(10))]) else { unreachable!() };
+            fetched.threads = HashMap::from([(1, score::PrThreads { comments: score::CommentStats::default(), last_activity: None, mention })]);
+            Poll::Fresh(fetched)
+        };
+        let ann = score::Mention { by: "Ann".into(), at: Utc::now() - chrono::Duration::hours(1) };
+        let queued = |applied: &Applied| -> Vec<(i64, Option<String>)> {
+            applied.queue.as_ref().expect("a queue").branches.iter().flat_map(|b| &b.prs).map(|p| (p.pr_id, p.mention.as_ref().map(|m| m.by.clone()))).collect()
+        };
+        file(&mut s, polled(None), Poll::Off);
+
+        let mentioned = file(&mut s, polled(Some(ann.clone())), Poll::Off);
+        assert_eq!(mentioned.outcome.fresh.iter().map(|i| i.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(queued(&mentioned), [(1, Some("Ann".to_string()))]);
+        assert_eq!((s.status().counts.reviews, s.status().items[0].summary.mention.clone()), (1, Some(ann.clone())));
+        assert!(file(&mut s, polled(Some(ann)), Poll::Off).outcome.fresh.is_empty(), "announced once");
+
+        let replied = file(&mut s, polled(None), Poll::Off);
+        assert!(queued(&replied).is_empty());
+        assert_eq!((s.status().counts.reviews, s.status().items[0].summary.mention.clone()), (0, None));
+    }
+
+    #[test]
+    fn beginPoll_settlesOnlyHiddenAdoPrsWithKnownThreads_andTheirRowsKeepThem() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("settled");
-        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None };
-        // 1 approved, 2 waiting on me, 3 hidden, 4 approved with threads that failed to load.
+        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None, mention: None };
+        // 1 approved (its threads load every poll, for a mention), 2 waiting on me, 3 hidden, 4 hidden with threads that failed to load.
         let prs = vec![ado_pr(1, "b1", Some(10)), ado_pr(2, "b2", Some(0)), ado_pr(3, "b3", Some(0)), ado_pr(4, "b4", Some(10))];
         let Poll::Fresh(mut fetched) = ado(prs) else { unreachable!() };
-        fetched.threads = HashMap::from([(1, known), (2, known), (3, known)]);
-        s.ws.hidden.insert(3);
+        fetched.threads = HashMap::from([(1, known.clone()), (2, known.clone()), (3, known.clone())]);
+        s.ws.hidden.extend([3, 4]);
         file(&mut s, Poll::Fresh(fetched), Poll::Off);
 
         let ticket = s.begin_poll(Utc::now()).expect("a ticket");
-        assert_eq!(ticket.settled, HashMap::from([(1, "sha1".to_string()), (3, "sha1".to_string())]));
+        assert_eq!(ticket.settled, HashMap::from([(3, "sha1".to_string())]));
 
         let prs = vec![ado_pr(1, "b1", Some(10)), ado_pr(2, "b2", Some(0)), ado_pr(3, "b3", Some(0)), ado_pr(4, "b4", Some(10))];
         file(&mut s, ado(prs), Poll::Off);
@@ -1333,10 +1482,10 @@ pub(crate) mod tests {
     #[test]
     fn beginPoll_pushedWhileItsThreadsFailed_settlesAtTheCommitWhoseThreadsLoaded() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("settled-push");
-        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None };
+        let known = score::PrThreads { comments: score::CommentStats { total: 3, open_threads: 1 }, last_activity: None, mention: None };
         s.ws.hidden.insert(1);
         let Poll::Fresh(mut fetched) = ado(vec![ado_pr(1, "b1", Some(0))]) else { unreachable!() };
-        fetched.threads = HashMap::from([(1, known)]);
+        fetched.threads = HashMap::from([(1, known.clone())]);
         file(&mut s, Poll::Fresh(fetched), Poll::Off);
 
         // Pushed, and the threads request for the new head fails: the old comments stay, but not as the new head's.
@@ -1383,15 +1532,17 @@ pub(crate) mod tests {
     fn saveWorkspace_newOrganization_leavesNoThreadsToCarry() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("save-workspace-org");
         let known = score::CommentStats { total: 2, open_threads: 0 };
-        let ado_item = ReviewItem { provider: Provider::Ado, comments: Some(known), ..pr(1, ReviewState::NeedsReview) };
-        let github_item = ReviewItem { comments: Some(known), ..pr(2, ReviewState::NeedsReview) };
+        let mention = Some(score::Mention { by: "ann".into(), at: Utc::now() });
+        let ado_item = ReviewItem { provider: Provider::Ado, comments: Some(known), mention: mention.clone(), ..pr(1, ReviewState::NeedsReview) };
+        let github_item = ReviewItem { comments: Some(known), mention: mention.clone(), ..pr(2, ReviewState::NeedsReview) };
         s.ws.items = vec![ado_item, github_item];
 
         let mut changed = s.settings.workspaces[0].clone();
         changed.azure_dev_ops.organization = "other".into();
         s.save_workspace(changed).expect("saved");
 
-        assert_eq!(s.ws.items.iter().map(|i| (i.id, i.comments)).collect::<Vec<_>>(), [(1, None), (2, Some(known))]);
+        let kept: Vec<_> = s.ws.items.iter().map(|i| (i.id, i.comments, i.mention.clone())).collect();
+        assert_eq!(kept, [(1, None, None), (2, Some(known), mention)]);
     }
 
     /// Workspace `id` on organization `acme`, with my vote on PR 101 at `sha0` and hidden PRs 101 (Azure DevOps) and 7
@@ -1548,6 +1699,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn saveWorkspace_organizationLostFromTheFile_retypedAndAnswering_keepsMyVotes() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("org-lost");
+        let voted = on_acme(&mut s, "a");
+        // A hand-edited `"organization": null` loads as none.
+        s.settings.workspaces[0].azure_dev_ops.organization.clear();
+        set_organization(&mut s, "a", "acme");
+        assert_eq!(recorded(&s, "a"), None, "no organization to name as the owner");
+        apply_ado(&mut s, approved_101());
+        assert_eq!((s.ws.items[0].state, s.store.memory("a")), (ReviewState::ReReview, voted));
+    }
+
+    #[test]
+    fn applyPoll_organizationRecordDamaged_forgetsTheVotesAtTheFirstAnswer() {
+        let Fixture { mut s, dir, .. } = two_workspaces("org-record-damaged");
+        on_acme(&mut s, "a");
+        std::fs::write(queue::workspace_dir(&dir.0, "a").join("votes-organization.json"), "\"acm").expect("damaged");
+        apply_ado(&mut s, approved_101());
+        assert_eq!(s.ws.items[0].state, ReviewState::Approved, "the votes may be another organization's");
+        assert_eq!((s.store.memory("a")[&101].commit.as_str(), recorded(&s, "a").as_deref()), ("sha1", Some("acme")));
+        assert_eq!(s.store.hidden("a"), store::Hidden::from([(7, Some(Provider::GitHub))]), "GitHub's hidden PR stays");
+    }
+
+    #[test]
     fn saveWorkspace_organizationRecordUnreadable_refusesANewOrganization_andAnAnswerCountsAsFailed() {
         let Fixture { mut s, dir, .. } = two_workspaces("org-record-unreadable");
         on_acme(&mut s, "a");
@@ -1639,6 +1813,20 @@ pub(crate) mod tests {
         s.set_hidden(&key, false).expect("shown");
         assert!(s.store.hidden("a").is_empty());
         assert_eq!(poll(&mut s, &[1]), ids(&[]), "unhiding is not news either");
+    }
+
+    #[test]
+    fn applyPoll_cappedMentionedSearch_prunesNoHiddenGitHubPr() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("hide-capped");
+        poll(&mut s, &[1]);
+        let key = s.rows()[0].key.clone();
+        s.set_hidden(&key, true).expect("hidden");
+
+        file(&mut s, Poll::Off, Poll::Fresh(github::tests::capped(&[])));
+        assert_eq!(s.ws.hidden, ids(&[1]), "it may be open past Mentioned's first 50");
+
+        file(&mut s, Poll::Off, github(&[]));
+        assert_eq!(s.ws.hidden, ids(&[]), "closed");
     }
 
     #[test]
@@ -1917,6 +2105,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn applyPoll_unchangedVotes_leaveVotesJsonAlone_untilAVoteChanges() {
+        let Fixture { mut s, dir, .. } = two_workspaces("votes-unchanged");
+        apply_ado(&mut s, approved_101());
+        let votes = queue::workspace_dir(&dir.0, "a").join("votes.json");
+        std::fs::remove_file(&votes).expect("the first answer saved my vote");
+        apply_ado(&mut s, approved_101());
+        assert!(!votes.exists(), "the same answer saves nothing");
+        apply_ado(&mut s, ado(vec![ado_pr(101, "c", Some(5))]));
+        assert_eq!(s.store.memory("a")[&101].vote, 5);
+    }
+
+    #[test]
+    fn applyPoll_votesNotSaved_saysSoInTheStatusLine_andTriesAgainNextPoll() {
+        let Fixture { mut s, dir, .. } = two_workspaces("votes-unsaved");
+        // A folder where votes.json goes: saving fails.
+        let votes = queue::workspace_dir(&dir.0, "a").join("votes.json");
+        std::fs::create_dir_all(&votes).expect("folder");
+        apply_ado(&mut s, approved_101());
+        let error = s.status().error.expect("a status line");
+        assert!(error.starts_with("Couldn't save ") && error.contains("votes.json"), "{error}");
+
+        std::fs::remove_dir(&votes).expect("removed");
+        apply_ado(&mut s, approved_101());
+        assert_eq!((s.store.memory("a")[&101].commit.as_str(), s.status().error), ("sha1", None));
+    }
+
+    #[test]
+    fn queueSaved_failure_staysInTheStatusLineUntilAQueueIsWritten() {
+        let Fixture { mut s, dir, .. } = two_workspaces("queue-unsaved");
+        let generation = s.generation;
+        let outcome = s.apply_poll(generation, Poll::Off, github(&[7]), Utc::now());
+        assert!(outcome.queue.is_some() && !queue::workspace_dir(&dir.0, "a").join(queue::QUEUE_FILE).exists(), "the queue is left to the caller");
+        s.queue_saved(generation, Err("queue.json: denied".into()));
+        assert_eq!(s.status().error.as_deref(), Some("Couldn't save queue.json: denied"));
+        s.apply_poll(generation, Poll::Off, github(&[7]), Utc::now());
+        assert_eq!(s.status().error.as_deref(), Some("Couldn't save queue.json: denied"), "a poll doesn't hide it before its queue is written");
+        s.queue_saved(generation, Ok(()));
+        assert_eq!(s.status().error, None);
+    }
+
+    #[test]
+    fn queueSaved_afterASwitch_isNotShownOnTheWorkspaceSwitchedTo() {
+        let Fixture { mut s, dir: _dir, .. } = two_workspaces("queue-unsaved-switch");
+        let generation = s.generation;
+        s.apply_poll(generation, Poll::Off, github(&[7]), Utc::now());
+        s.switch("b").expect("switched");
+        s.queue_saved(generation, Err("queue.json: denied".into()));
+        assert_eq!(s.status().error, None);
+    }
+
+    #[test]
     fn applyPoll_bothSourcesFresh_announcesAzureDevOpsNewPrsThenGitHubs() {
         let Fixture { mut s, dir: _dir, .. } = two_workspaces("both-fresh");
         s.store.save_pat("a", "pat").expect("saved");
@@ -1940,17 +2179,24 @@ pub(crate) mod tests {
     fn pruneHidden_learningASource_isSaved() {
         let mut ws = hidden_state();
         ws.urls.insert(1, "https://x/1".into());
-        assert!(prune_hidden(&mut ws, &complete(&[]), &complete(&[])), "1's source was learned, so the file changes");
+        assert!(prune_hidden(&mut ws, &complete(&[]), &HashSet::new(), &complete(&[])), "1's source was learned, so the file changes");
         assert_eq!(hidden_file(&ws), store::Hidden::from([(1, Some(Provider::Ado)), (2, Some(Provider::GitHub)), (3, None)]));
-        assert!(!prune_hidden(&mut ws, &complete(&[]), &complete(&[])));
+        assert!(!prune_hidden(&mut ws, &complete(&[]), &HashSet::new(), &complete(&[])));
     }
 
     #[test]
     fn pruneHidden_failedAzureDevOps_keepsItsHiddenPrs_andPrunesGitHubsClosedOnes() {
         let mut ws = hidden_state();
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::GitHub]), &complete(&[])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::GitHub]), &HashSet::new(), &complete(&[])));
         assert_eq!(ws.hidden, ids(&[1, 3]), "1 is Azure DevOps's, 3 has no known source while Azure DevOps failed");
         assert_eq!(ws.hidden_source.get(&1), Some(&Provider::Ado));
+    }
+
+    #[test]
+    fn pruneHidden_openButNoLongerListed_staysHidden() {
+        let mut ws = hidden_state();
+        prune_hidden(&mut ws, &complete(&[Provider::GitHub]), &ids(&[2]), &complete(&[]));
+        assert!(ws.hidden.contains(&2));
     }
 
     #[test]
@@ -1958,7 +2204,7 @@ pub(crate) mod tests {
         let mut ws = hidden_state();
         ws.items.clear();
         ws.hidden_source.insert(1, Provider::Ado);
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &complete(&[])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &HashSet::new(), &complete(&[])));
         assert_eq!(ws.hidden, ids(&[2, 3]));
     }
 
@@ -1966,7 +2212,7 @@ pub(crate) mod tests {
     fn pruneHidden_everySourceComplete_prunesWhatClosed_andKeepsWhatIsOpen() {
         let mut ws = hidden_state();
         ws.urls.insert(1, "https://x/1".into());
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado, Provider::GitHub]), &complete(&[])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado, Provider::GitHub]), &HashSet::new(), &complete(&[])));
         assert_eq!(ws.hidden, ids(&[1]));
         assert_eq!(ws.hidden_source.keys().copied().collect::<HashSet<_>>(), ids(&[1]));
     }
@@ -1975,7 +2221,7 @@ pub(crate) mod tests {
     fn pruneHidden_sourceTurnedOff_keepsItsHiddenPrs_butAnUnknownOneGoes() {
         let mut ws = hidden_state();
         ws.items.clear();
-        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &complete(&[Provider::GitHub])));
+        assert!(prune_hidden(&mut ws, &complete(&[Provider::Ado]), &HashSet::new(), &complete(&[Provider::GitHub])));
         assert_eq!(ws.hidden, ids(&[2]), "2 is GitHub's, which is off; 1 closed on Azure DevOps; 3 has no source");
     }
 

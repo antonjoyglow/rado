@@ -58,57 +58,14 @@ pub struct ReviewRow {
     pub members: Vec<Member>,
     /// Age of the row's most recently opened PR; "Your PRs" sorts on it, newest first.
     pub newest_age_hours: i64,
-    /// The tracker's issue key in the branch name, such as `ABC-12` in `feature/ABC-12-login`; none without a tracker.
+    /// The tracker's issue key in the branch name, such as `ABC-12` in `feature/ABC-12-login`; none without a tracker or its team keys.
     pub ticket: Option<String>,
 }
 
-/// Standards whose names look like keys: `fix/UTF-8`, `ISO-8601`, `SHA-256`.
-const NOT_KEYS: [&str; 3] = ["UTF", "ISO", "SHA"];
-
-/// The first `KEY-123` in a branch, upper-cased. With team `keys`, only those count, in any case, at the start
-/// or after `/`, `-` or `_`; `hoo-342-343-title` gives the first number, `HOO-342`, and Jira's `MY_PROJ-12`
-/// counts whole. Without them: letters and
-/// digits starting with a letter, a dash and digits, standing alone between non-alphanumeric characters. An
-/// upper-case key counts anywhere. With `any_case`, a lower-case one counts too in Linear's default shape,
-/// `anton/eng-123-title`: letters only, right after a `/`, and followed by more name. `release-2026` and
-/// `renovate/node-20` stay plain branches; `chore/node-18-upgrade` reads as a key, which team keys rule out.
-pub fn ticket_key(branch: &str, any_case: bool, keys: &[String]) -> Option<String> {
-    if !keys.is_empty() {
-        return team_key(branch, keys);
-    }
-    let bytes = branch.as_bytes();
-    let alnum = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric());
-    (0..bytes.len()).find_map(|start| {
-        if !bytes[start].is_ascii_alphabetic() || branch[..start].chars().next_back().is_some_and(char::is_alphanumeric) {
-            return None;
-        }
-        let mut i = start;
-        while alnum(i) {
-            i += 1;
-        }
-        let prefix = &branch[start..i];
-        if bytes.get(i) != Some(&b'-') || NOT_KEYS.iter().any(|k| k.eq_ignore_ascii_case(prefix)) {
-            return None;
-        }
-        let digits = i + 1;
-        let mut end = digits;
-        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-            end += 1;
-        }
-        // `CVE-2024-3094`: a second dash and digits make an id, not a key.
-        if end == digits || letter_or_digit_at(branch, end) || (bytes.get(end) == Some(&b'-') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)) {
-            return None;
-        }
-        let upper = !prefix.bytes().any(|b| b.is_ascii_lowercase());
-        let linear_shape = start > 0
-            && bytes[start - 1] == b'/'
-            && prefix.bytes().all(|b| b.is_ascii_alphabetic())
-            && matches!(bytes.get(end), Some(b'-' | b'_'));
-        (upper || (any_case && linear_shape)).then(|| branch[start..end].to_ascii_uppercase())
-    })
-}
-
-fn team_key(branch: &str, keys: &[String]) -> Option<String> {
+/// The first team key in a branch with its number, upper-cased: a key from `keys`, in any case, at the start or after
+/// `/`, `-` or `_`, then a dash and digits. `hoo-342-343-title` gives the first number, `HOO-342`, and Jira's
+/// `MY_PROJ-12` counts whole. Without keys there is none: nothing in `fix/HTTP-2-push` tells it from `ABC-12`.
+pub fn ticket_key(branch: &str, keys: &[String]) -> Option<String> {
     let bytes = branch.as_bytes();
     let alnum = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric());
     (0..bytes.len()).find_map(|start| {
@@ -138,25 +95,51 @@ fn letter_or_digit_at(branch: &str, at: usize) -> bool {
     branch[at..].chars().next().is_some_and(char::is_alphanumeric)
 }
 
-/// Groups my ranked PRs by source branch, adds the related PRs on those branches, and orders rows by score.
-/// Rows carry ticket keys only when the workspace has a tracker.
+/// Source branches that unrelated PRs share: long-lived branches (`dev`→`qa` syncs in two repos are two changes) and
+/// GitHub's web-editor default, `patch-1`, `patch-2`, ….
+pub fn shared_name(branch: &str) -> bool {
+    const LONG_LIVED: [&str; 15] = [
+        "main", "master", "trunk", "dev", "develop", "development", "qa", "test", "testing", "uat", "stage", "staging", "prod", "production", "release",
+    ];
+    LONG_LIVED.iter().any(|name| name.eq_ignore_ascii_case(branch))
+        || branch.strip_prefix("patch-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The owner in a GitHub PR link, `https://github.com/{owner}/{repo}/pull/{n}`; none for any other shape.
+fn github_owner(url: &str) -> Option<&str> {
+    let mut parts = url.strip_prefix("https://github.com/")?.split('/');
+    let (owner, _repo, pull) = (parts.next()?, parts.next()?, parts.next()?);
+    (!owner.is_empty() && pull == "pull").then_some(owner)
+}
+
+/// Groups my ranked PRs by source branch, adds the related PRs on those branches, and orders rows by score. On GitHub,
+/// where Rado lists PRs from any repo, a branch joins only PRs under one owner, as in the MCP queue.
+/// Rows carry ticket keys only when the workspace has a tracker with team keys.
 pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, String>, tracker: &Tracker) -> Vec<ReviewRow> {
-    let mut groups: Vec<(Provider, &str, Vec<&ReviewItem>)> = Vec::new();
+    let mut groups: Vec<(Provider, Option<&str>, &str, Vec<&ReviewItem>)> = Vec::new();
     for item in items {
-        match groups.iter_mut().find(|(provider, branch, _)| *provider == item.provider && *branch == item.branch) {
-            Some((_, _, members)) => members.push(item),
-            None => groups.push((item.provider, &item.branch, vec![item])),
+        let joinable = !shared_name(&item.branch);
+        let owner = (item.provider == Provider::GitHub).then(|| urls.get(&item.id).and_then(|u| github_owner(u))).flatten();
+        match groups.iter_mut().find(|(provider, o, branch, _)| joinable && *provider == item.provider && *o == owner && *branch == item.branch) {
+            Some((_, _, _, members)) => members.push(item),
+            None => groups.push((item.provider, owner, &item.branch, vec![item])),
         }
     }
 
     let mut rows: Vec<ReviewRow> = groups
         .into_iter()
-        .map(|(provider, branch, mut mine)| {
+        .map(|(provider, owner, branch, mut mine)| {
             // The lead names the row: its state picks the tab, its score places the row. A PR waiting on me leads, so a
-            // row that counts as waiting also shows as the work waiting, not as the approved PR beside it.
+            // row that counts as waiting also shows as the work waiting, not as the approved PR beside it; a review leads
+            // a PR that waits only for a reply to a mention, which the Mentions tab shows anyway.
             let stale = |i: &ReviewItem| i.state == ReviewState::Stale;
             mine.sort_by(|a, b| {
-                a.hidden.cmp(&b.hidden).then(stale(a).cmp(&stale(b))).then(b.actionable.cmp(&a.actionable)).then(b.score.cmp(&a.score))
+                a.hidden
+                    .cmp(&b.hidden)
+                    .then(stale(a).cmp(&stale(b)))
+                    .then(b.waits_on_work().cmp(&a.waits_on_work()))
+                    .then(b.actionable.cmp(&a.actionable))
+                    .then(b.score.cmp(&a.score))
             });
             let others: Vec<&Related> = related.iter().filter(|r| r.provider == provider && r.branch == branch).collect();
             let lead = mine[0];
@@ -185,6 +168,7 @@ pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, Stri
                 approvals: mine.iter().map(|m| m.approvals).sum(),
                 objections: mine.iter().map(|m| m.objections).sum(),
                 comments,
+                mention: mine.iter().filter(|m| !m.hidden).filter_map(|m| m.mention.clone()).max_by_key(|m| m.at),
                 actionable: mine.iter().any(|m| m.actionable && !m.hidden),
                 ..lead.clone()
             };
@@ -215,12 +199,16 @@ pub fn group(items: &[ReviewItem], related: &[Related], urls: &HashMap<i64, Stri
                     agent_draft: None,
                 }))
                 .collect::<Vec<_>>();
-            let key = if members.len() > 1 { format!("branch:{provider:?}:{branch}") } else { format!("pr:{}", lead.id) };
+            // `:` can't appear in a git ref, so an owner's key can't equal another branch's.
+            let key = match owner {
+                _ if members.len() == 1 => format!("pr:{}", lead.id),
+                Some(owner) => format!("branch:{provider:?}:{owner}:{branch}"),
+                None => format!("branch:{provider:?}:{branch}"),
+            };
             let newest_age_hours = mine.iter().map(|m| m.age_hours).min().unwrap_or_default();
             let ticket = match tracker {
                 Tracker::None => None,
-                Tracker::Jira { keys, .. } => ticket_key(branch, false, keys),
-                Tracker::Linear { keys, .. } => ticket_key(branch, true, keys),
+                Tracker::Jira { keys, .. } | Tracker::Linear { keys, .. } => ticket_key(branch, keys),
             };
             ReviewRow { key, summary, members, newest_age_hours, ticket }
         })
@@ -294,6 +282,7 @@ mod tests {
             approvals: 1,
             objections: 0,
             comments: None,
+            mention: None,
             actionable: true,
         }
     }
@@ -356,7 +345,7 @@ mod tests {
 
     #[test]
     fn group_twoPrsWaitingOnMe_theHigherScoreLeads() {
-        let my_pr_needing_work = ReviewItem { state: ReviewState::Mine, ..item(1, "Api", "feature/x", 90) };
+        let my_pr_needing_work = ReviewItem { state: ReviewState::Mine, objections: 1, ..item(1, "Api", "feature/x", 90) };
         let rows = group(&[item(2, "Web", "feature/x", 50), my_pr_needing_work], &[], &HashMap::new(), &Tracker::None);
         assert_eq!(rows[0].summary.state, ReviewState::Mine);
         assert_eq!(counts(&rows), Counts { reviews: 0, mine: 1 });
@@ -373,6 +362,25 @@ mod tests {
 
         let all_hidden = group(&[hidden_review], &[], &HashMap::new(), &Tracker::None);
         assert!(all_hidden[0].summary.hidden && !all_hidden[0].summary.actionable, "the list's next review relies on this");
+    }
+
+    #[test]
+    fn group_reviewLeadsAnApprovedPrWaitingOnlyForAReply() {
+        let mention = Some(crate::score::Mention { by: "ann".into(), at: at(-1) });
+        let asked = ReviewItem { state: ReviewState::Approved, mention, ..item(1, "Api", "feature/x", 40) };
+        let rows = group(&[asked, ReviewItem { draft: true, ..item(2, "Web", "feature/x", 10) }], &[], &HashMap::new(), &Tracker::None);
+        assert_eq!((rows[0].summary.id, rows[0].summary.state), (2, ReviewState::NeedsReview));
+        assert!(rows[0].summary.mention.is_some(), "the row still shows in Mentions");
+    }
+
+    #[test]
+    fn group_rowMention_isTheLatestOfItsVisiblePrs() {
+        let mention = |by: &str, hour: i64| Some(crate::score::Mention { by: by.into(), at: at(hour) });
+        let older = ReviewItem { mention: mention("ann", -3), ..item(1, "Api", "feature/x", 60) };
+        let newer_hidden = ReviewItem { mention: mention("bob", -1), hidden: true, ..item(2, "Web", "feature/x", 50) };
+        let rows = group(&[older, newer_hidden.clone()], &[], &HashMap::new(), &Tracker::None);
+        assert_eq!(rows[0].summary.mention.as_ref().map(|m| m.by.as_str()), Some("ann"));
+        assert_eq!(group(&[newer_hidden], &[], &HashMap::new(), &Tracker::None)[0].summary.mention, None);
     }
 
     #[test]
@@ -428,6 +436,32 @@ mod tests {
         assert_eq!((rows[0].summary.age_hours, rows[0].newest_age_hours), (2, 1), "oldest and newest PR ages");
         assert_eq!(rows[0].members.iter().map(|m| m.id).collect::<Vec<_>>(), [2, 1]);
         assert_eq!(rows[1].key, "pr:3");
+    }
+
+    #[test]
+    fn group_sharedBranchNameAcrossRepos_isOneRowPerPr() {
+        let items = [
+            item(1, "Api", "main", 60),
+            item(2, "Core", "main", 55),
+            item(3, "Api", "dev", 50),
+            item(4, "Core", "Develop", 45),
+            item(5, "Web", "Develop", 40),
+            item(6, "Api", "patch-1", 35),
+            item(7, "Core", "patch-1", 30),
+            item(8, "Api", "patch-12", 25),
+            item(9, "Core", "patch-12", 20),
+        ];
+        let rows = group(&items, &[], &urls(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), &Tracker::None);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["pr:1", "pr:2", "pr:3", "pr:4", "pr:5", "pr:6", "pr:7", "pr:8", "pr:9"]);
+        assert_eq!(open_urls(&rows[0]), ["https://x/1#rado=main"], "a lone PR's tab joins no tab group");
+    }
+
+    #[test]
+    fn group_branchMerelyContainingASharedName_stillGroupsAcrossRepos() {
+        for branch in ["feature/main-menu", "dev-tools", "patch-1-fix", "patch-", "users/me/dev"] {
+            let rows = group(&[item(1, "Api", branch, 60), item(2, "Core", branch, 50)], &[], &urls(&[1, 2]), &Tracker::None);
+            assert_eq!(rows.len(), 1, "{branch}");
+        }
     }
 
     #[test]
@@ -506,25 +540,72 @@ mod tests {
         assert_eq!((rows[1].key.as_str(), rows[1].members.len()), ("branch:Ado:feature/x", 2), "Azure DevOps related PRs join only the Azure DevOps row");
     }
 
+    /// A GitHub PR on `branch` in `owner/repo`, with its link.
+    fn github(id: i64, owner: &str, repo: &str, branch: &str) -> (ReviewItem, (i64, String)) {
+        let item = ReviewItem { provider: Provider::GitHub, ..item(id, repo, branch, 60 - id as i32) };
+        (item, (id, format!("https://github.com/{owner}/{repo}/pull/{id}")))
+    }
+
+    fn github_rows(prs: &[(ReviewItem, (i64, String))]) -> Vec<ReviewRow> {
+        let items: Vec<ReviewItem> = prs.iter().map(|(i, _)| i.clone()).collect();
+        group(&items, &[], &prs.iter().map(|(_, u)| u.clone()).collect(), &Tracker::None)
+    }
+
+    #[test]
+    fn group_githubBranchUnderTwoOwners_isOneRowPerOwner() {
+        let rows = github_rows(&[github(1, "acme", "web", "fix-typo"), github(2, "stranger", "docs", "fix-typo")]);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["pr:1", "pr:2"]);
+        assert_eq!(open_urls(&rows[1]), ["https://github.com/stranger/docs/pull/2#rado=fix-typo"], "no tab group with the other owner's PR");
+    }
+
+    #[test]
+    fn group_githubBranchAcrossOneOwnersRepos_isOneRow() {
+        let rows = github_rows(&[github(1, "acme", "web", "feature/x"), github(2, "acme", "api", "feature/x")]);
+        assert_eq!((rows.len(), rows[0].key.as_str(), rows[0].members.len()), (1, "branch:GitHub:acme:feature/x", 2));
+    }
+
+    #[test]
+    fn group_githubAggregatesOfTwoOwnersOnOneBranch_haveDistinctKeys() {
+        let rows = github_rows(&[
+            github(1, "acme", "web", "fix-typo"),
+            github(2, "other", "web", "fix-typo"),
+            github(3, "acme", "api", "fix-typo"),
+            github(4, "other", "api", "fix-typo"),
+        ]);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["branch:GitHub:acme:fix-typo", "branch:GitHub:other:fix-typo"]);
+        assert_eq!(rows[1].members.iter().map(|m| m.id).collect::<Vec<_>>(), [2, 4]);
+    }
+
+    #[test]
+    fn group_githubLinkWithoutAnOwner_groupsOnTheBranchAsBefore() {
+        let items = [on(Provider::GitHub, "feature/x"), ReviewItem { id: 2, ..on(Provider::GitHub, "feature/x") }];
+        let rows = group(&items, &[], &urls(&[1, 2]), &Tracker::None);
+        assert_eq!((rows.len(), rows[0].key.as_str()), (1, "branch:GitHub:feature/x"));
+    }
+
     fn on(provider: Provider, branch: &str) -> ReviewItem {
         ReviewItem { provider, ..item(1, "Api", branch, 60) }
     }
 
-    fn jira() -> Tracker {
-        Tracker::Jira { site: "acme.atlassian.net".into(), keys: Vec::new() }
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(|k| k.to_string()).collect()
     }
 
-    fn linear() -> Tracker {
-        Tracker::Linear { workspace: "acme".into(), keys: Vec::new() }
+    fn jira(team_keys: &[&str]) -> Tracker {
+        Tracker::Jira { site: "acme.atlassian.net".into(), keys: keys(team_keys) }
+    }
+
+    fn linear(team_keys: &[&str]) -> Tracker {
+        Tracker::Linear { workspace: "acme".into(), keys: keys(team_keys) }
     }
 
     #[test]
     fn group_branchWithIssueKey_carriesTheTicketOnBothProviders() {
         for provider in [Provider::Ado, Provider::GitHub] {
-            let rows = group(&[on(provider, "feature/ABC-12-login")], &[], &urls(&[1]), &jira());
+            let rows = group(&[on(provider, "feature/ABC-12-login")], &[], &urls(&[1]), &jira(&["ABC"]));
             assert_eq!(rows[0].ticket.as_deref(), Some("ABC-12"), "{provider:?}");
         }
-        let rows = group(&[on(Provider::GitHub, "anton/eng-123-add-login")], &[], &urls(&[1]), &linear());
+        let rows = group(&[on(Provider::GitHub, "anton/eng-123-add-login")], &[], &urls(&[1]), &linear(&["ENG"]));
         assert_eq!(rows[0].ticket.as_deref(), Some("ENG-123"));
     }
 
@@ -536,31 +617,72 @@ mod tests {
     }
 
     #[test]
-    fn group_githubBranchWithStandardName_hasNoTicket() {
-        for tracker in [jira(), linear()] {
-            for branch in ["fix/UTF-8", "fix/utf-8-decoding", "feature/ISO-8601-dates", "chore/SHA-256"] {
+    fn group_trackerWithoutTeamKeys_hasNoTicket() {
+        for tracker in [jira(&[]), linear(&[])] {
+            for branch in [
+                "chore/node-18-upgrade",
+                "fix/HTTP-2-push",
+                "feature/WCAG-21-contrast",
+                "feature/abc-1-ENG-123",
+                "feature/ABC-12-login",
+                "anton/eng-123-add-login",
+            ] {
                 assert_eq!(group(&[on(Provider::GitHub, branch)], &[], &urls(&[1]), &tracker)[0].ticket, None, "{branch} with {tracker:?}");
             }
         }
     }
 
     #[test]
-    fn ticketKey_upperCase_findsTheKeyInCommonBranchShapes() {
+    fn ticketKey_standardsAsTeamKeys_makeChipsOnlyWhenListed() {
+        let standards = keys(&["ISO", "UTF", "SHA"]);
+        for (branch, key) in [("feature/ISO-12-dates", Some("ISO-12")), ("fix/utf-8", Some("UTF-8")), ("chore/SHA-256", Some("SHA-256"))] {
+            assert_eq!(ticket_key(branch, &standards).as_deref(), key, "{branch}");
+        }
+        assert_eq!(ticket_key("fix/UTF-8", &keys(&["ABC"])), None);
+    }
+
+    /// Real branch names from a GitHub repo whose Linear team key is `HOO`, with the key each gives.
+    const HOO_BRANCHES: [(&str, Option<&str>); 22] = [
+        ("claude/hoo-342-343-355-player-card-panels", Some("HOO-342")),
+        ("antoncharalampidis/hoo-243-246-contracts-table", Some("HOO-243")),
+        ("codex/hoo-190-211-219-222-corrections", Some("HOO-190")),
+        ("codex/hoo-130-132-133-evidence", Some("HOO-130")),
+        ("hoo-312-overall-tournament-ranks", Some("HOO-312")),
+        ("hoo-315-shot-assist-quality", Some("HOO-315")),
+        ("antonchar/dependabot-120-d7f992", None),
+        ("codex/luna-6-high-default", None),
+        ("claude/sprint-3-player-deepdive", None),
+        ("codex/sprint-2-tactical-direction", None),
+        ("arch/wave-7-tickerq-migration", None),
+        ("arch/wave-3-user-slices", None),
+        ("codex/sprint-1-linear-stories", None),
+        ("jtsompos/hoo-404-fit-pooling", Some("HOO-404")),
+        ("codex/hoo-427-player-characteristics-v1", Some("HOO-427")),
+        ("antonchar/hoo-436-completion-and-progress-f6da32", Some("HOO-436")),
+        ("admin/hoo-344-season-development-chart-separate-domestic-vs-european", Some("HOO-344")),
+        ("research/hoo-387-synergy-eda", Some("HOO-387")),
+        ("dependabot/npm_and_yarn/hoopwise-ui/pnpm-d06417c1ec", None),
+        ("claude/pnpm-deps-2026-10-30", None),
+        ("antonchar/primeng-22-1-4", None),
+        ("antonchar/timescale-4gb-settings", None),
+    ];
+
+    #[test]
+    fn ticketKey_linearRepoBranches_matchOnlyHooAndNothingWithoutKeys() {
+        let keys = keys(&["HOO"]);
+        for (branch, key) in HOO_BRANCHES {
+            assert_eq!(ticket_key(branch, &keys).as_deref(), key, "{branch} with HOO");
+            assert_eq!(ticket_key(branch, &[]), None, "{branch} without keys");
+        }
+    }
+
+    #[test]
+    fn ticketKey_teamKeys_matchAnyCaseAtABoundaryOnly() {
+        let keys = keys(&["HOO", "ABC", "MY_PROJ", "X2Y", "O", "BC"]);
         for (branch, key) in [
             ("ABC-12", Some("ABC-12")),
-            ("feature/ABC-12", Some("ABC-12")),
             ("epic/ABC-4640", Some("ABC-4640")),
-            ("bugfix/ABC-7_null-check", Some("ABC-7")),
             ("users/me/X2Y-99-fix", Some("X2Y-99")),
-            ("feature/login-ABC-12", Some("ABC-12")),
-            ("fix/UTF-8", None),
-            ("feature/ISO-8601", None),
-            ("SHA-256-pin", None),
-            ("security/CVE-2024-3094", None),
-            ("feature/CVE-42-patch", Some("CVE-42")),
-            ("feature/abc-12-login", None),
-            ("feature/NOTE-", None),
-            ("release-2026", None),
             ("feature/MYABC-12x", None),
             ("featureABC-12", None),
             ("feature/HÖO-12", None),
@@ -568,73 +690,6 @@ mod tests {
             ("feature/über-ABC-12", Some("ABC-12")),
             ("feature/ABC-12ä", None),
             ("main", None),
-        ] {
-            assert_eq!(ticket_key(branch, false, &[]).as_deref(), key, "{branch}");
-        }
-    }
-
-    #[test]
-    fn ticketKey_anyCase_takesLinearBranchesAndUpperCasesTheKey() {
-        for (branch, key) in [
-            ("anton/eng-123-add-login", Some("ENG-123")),
-            ("anton/Eng-12_title", Some("ENG-12")),
-            ("feature/ABC-12", Some("ABC-12")),
-            ("anton/eng-123", None),
-            ("eng-7-fix", None),
-            ("phase-2-rollout", None),
-            ("release/v2-1-hotfix", None),
-            ("release-2026", None),
-            ("renovate/node-20", None),
-            ("dependabot/npm_and_yarn/vite-5.4.2", None),
-            ("upgrade-node-20-lts", None),
-            ("fix/utf-8-decoding", None),
-            ("docs/iso-8601-dates", None),
-            ("ci/sha-256-pin", None),
-            ("anton/add-eng-12-x", None),
-        ] {
-            assert_eq!(ticket_key(branch, true, &[]).as_deref(), key, "{branch}");
-        }
-    }
-
-    /// Real branch names from a GitHub repo whose Linear team key is `HOO`: (branch, with keys `HOO`, with no keys).
-    const HOO_BRANCHES: [(&str, Option<&str>, Option<&str>); 22] = [
-        ("claude/hoo-342-343-355-player-card-panels", Some("HOO-342"), None),
-        ("antoncharalampidis/hoo-243-246-contracts-table", Some("HOO-243"), None),
-        ("codex/hoo-190-211-219-222-corrections", Some("HOO-190"), None),
-        ("codex/hoo-130-132-133-evidence", Some("HOO-130"), None),
-        ("hoo-312-overall-tournament-ranks", Some("HOO-312"), None),
-        ("hoo-315-shot-assist-quality", Some("HOO-315"), None),
-        ("antonchar/dependabot-120-d7f992", None, Some("DEPENDABOT-120")),
-        ("codex/luna-6-high-default", None, Some("LUNA-6")),
-        ("claude/sprint-3-player-deepdive", None, Some("SPRINT-3")),
-        ("codex/sprint-2-tactical-direction", None, Some("SPRINT-2")),
-        ("arch/wave-7-tickerq-migration", None, Some("WAVE-7")),
-        ("arch/wave-3-user-slices", None, Some("WAVE-3")),
-        ("codex/sprint-1-linear-stories", None, Some("SPRINT-1")),
-        ("jtsompos/hoo-404-fit-pooling", Some("HOO-404"), Some("HOO-404")),
-        ("codex/hoo-427-player-characteristics-v1", Some("HOO-427"), Some("HOO-427")),
-        ("antonchar/hoo-436-completion-and-progress-f6da32", Some("HOO-436"), Some("HOO-436")),
-        ("admin/hoo-344-season-development-chart-separate-domestic-vs-european", Some("HOO-344"), Some("HOO-344")),
-        ("research/hoo-387-synergy-eda", Some("HOO-387"), Some("HOO-387")),
-        ("dependabot/npm_and_yarn/hoopwise-ui/pnpm-d06417c1ec", None, None),
-        ("claude/pnpm-deps-2026-10-30", None, None),
-        ("antonchar/primeng-22-1-4", None, None),
-        ("antonchar/timescale-4gb-settings", None, None),
-    ];
-
-    #[test]
-    fn ticketKey_linearRepoBranches_teamKeysMatchOnlyHooAndNoKeysKeepTheOldHeuristic() {
-        let keys = ["HOO".to_string()];
-        for (branch, with_keys, without) in HOO_BRANCHES {
-            assert_eq!(ticket_key(branch, true, &keys).as_deref(), with_keys, "{branch} with HOO");
-            assert_eq!(ticket_key(branch, true, &[]).as_deref(), without, "{branch} without keys");
-        }
-    }
-
-    #[test]
-    fn ticketKey_teamKeys_matchAnyCaseAtABoundaryOnly() {
-        let keys = ["HOO".to_string(), "ABC".to_string(), "MY_PROJ".to_string()];
-        for (branch, key) in [
             ("feature/ABC-12-login", Some("ABC-12")),
             ("feature/MY_PROJ-12", Some("MY_PROJ-12")),
             ("feature/proj-12", None),
@@ -652,16 +707,8 @@ mod tests {
             ("feature/hoo-v2", None),
             ("feature/ENG-12", None),
         ] {
-            assert_eq!(ticket_key(branch, false, &keys).as_deref(), key, "{branch}");
+            assert_eq!(ticket_key(branch, &keys).as_deref(), key, "{branch}");
         }
-    }
-
-    #[test]
-    fn group_trackerWithTeamKeys_usesThem() {
-        let tracker = Tracker::Linear { workspace: "acme".into(), keys: vec!["HOO".into()] };
-        let ticket = |branch: &str| group(&[on(Provider::GitHub, branch)], &[], &urls(&[1]), &tracker)[0].ticket.clone();
-        assert_eq!(ticket("hoo-312-overall-tournament-ranks").as_deref(), Some("HOO-312"));
-        assert_eq!(ticket("claude/sprint-3-player-deepdive"), None);
     }
 
     #[test]

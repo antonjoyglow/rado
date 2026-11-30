@@ -1,7 +1,7 @@
 //! What one source's poll gives the session, in the same shape for Azure DevOps and GitHub. Each source's adapter
 //! (`ado::digest`, `github::digest`) builds it; the session files it without knowing which source it came from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
@@ -131,6 +131,11 @@ pub struct SourcePoll {
     pub warning: Option<String>,
     /// Reviews waiting on me may be missing, so the queue names the source as missing.
     pub queue_partial: bool,
+    /// The open PRs fetched but not in `urls`, such as a GitHub one whose mention I answered: a hidden one stays hidden.
+    /// Azure DevOps lists every PR it fetches in `urls`.
+    pub open: HashSet<i64>,
+    /// A search came back capped without making the queue partial: a hidden PR it left out may still be open.
+    pub capped: bool,
 }
 
 #[cfg(test)]

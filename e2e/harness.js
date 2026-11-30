@@ -4,8 +4,8 @@ import { dirname, join } from "node:path";
 
 const mock = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mock.js"), "utf8");
 
-/** Opens the list with `snap` as get_snapshot's answer. */
-export async function open(page, snap) {
+/** Opens the list (or the counter, with view "pill") with `snap` as get_snapshot's answer. */
+export async function open(page, snap, view = "list") {
   await page.addInitScript(mock);
   await page.addInitScript((s) => {
     window.__e2e.responses.get_snapshot = s;
@@ -13,7 +13,7 @@ export async function open(page, snap) {
     window.__e2e.responses.extension_status = { folder: "extension", state: "notLoaded" };
     window.__e2e.responses.ink_status = { paired: false, address: "192.168.1.14:7878", problem: null };
   }, snap);
-  await page.goto("/?view=list");
+  await page.goto(`/?view=${view}`);
   await page.waitForFunction(() => window.__e2e.calls.some((c) => c.cmd === "get_snapshot"));
 }
 

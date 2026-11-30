@@ -12,7 +12,7 @@ Keep a good pace: no tests after every edit, only the check at the end (step 4).
    - the tests you'll add;
    - the behaviour that changes for existing users' data.
 2. **Grill the plan.** Give the plan and the issue to one blind reviewer subagent (model opus, effort high). Ask what is wrong or missing, what is simpler, and which existing test or doc contradicts it. Fix the plan. Ask the owner only when a decision has no sensible default.
-3. **Implement**, with regression tests in the existing suites (cargo `mod tests`, vitest). UI changes also add a case to `e2e/` and run `npm run e2e`; behaviour only the real WebView2 shows (windows, focus, theme on a live app) also runs `npm run e2e:webview2` (README, "Commands"). Code rules:
+3. **Implement**, with regression tests in the existing suites (cargo `mod tests`, vitest). UI changes also add a case to `e2e/` and run `npm run e2e`; behaviour only the real WebView2 shows (windows, focus, theme on a live app) also runs `npm run e2e:webview2` (CONTRIBUTING.md, "Commands"). Code rules:
    - comments only for constraints the code can't show;
    - no dead code;
    - English only;
@@ -37,7 +37,7 @@ Stay in your worktree and cut one branch per PR with `git switch -c <branch> ori
 
 ## Never
 
-- install Rado or run an installer (a Claude desktop session installs into the app's private AppData; see README, "Commands");
+- install Rado or run an installer (a Claude desktop session installs into the app's private AppData; see CONTRIBUTING.md, "Commands");
 - enter or read real tokens;
 - touch the real `%APPDATA%\dev.antonis.rado`;
 - change system settings;
@@ -49,11 +49,13 @@ Windows: Git Bash mangles backslashes in heredocs and inline scripts, so write s
 ## Orchestrator
 
 - Start one session per issue with this file as its brief, the release branch filled in, and any default the owner already chose.
+- Starting a session from `<release branch>` needs a local branch of that name, checked out in no worktree: run `git fetch origin && git branch -f <release branch> origin/<release branch>` before each start, so it carries the PRs merged since.
+- The app refuses to start a session in a turn that began with another session's report; only a turn begun by the owner's message works. To run issues one by one, tell the owner that each next issue needs their "go"; independent issues can start together in one turn.
 - A status message that isn't done, blocked or asking the owner gets a one-line reply and no tool calls.
 - A product decision taken on the owner's behalf goes on its issue as a comment (what was decided and why), so the owner can overturn it there.
 
 ## Release-level steps
 
 1. After the last issue PR merges and before QA: one blind Opus review (effort high) of `git diff main...<release branch>`, asking specifically for interactions between PRs: shared state, load paths, migrations, settings and data-file formats. Per-PR reviews don't see these.
-2. QA, then release as in README, "Releasing".
-3. At release end, remove the worktrees of merged branches (`git worktree list`, `git worktree remove <path>`), then `git worktree prune`.
+2. QA, then release as in [releasing.md](releasing.md).
+3. At release end, archive the issue sessions and remove the worktrees as in [releasing.md](releasing.md), step 8.

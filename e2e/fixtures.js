@@ -81,6 +81,7 @@ export function item(given = {}) {
     approvals: 0,
     objections: 0,
     comments: null,
+    mention: null,
     actionable: true,
     ...extra,
   };

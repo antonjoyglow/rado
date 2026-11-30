@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::group::Related;
-use crate::score::{self, CommentStats, PrFacts, PrThreads, Provider, ReviewItem, ReviewState, VoteMemory, VotedAt};
+use crate::score::{self, CommentStats, Mention, PrFacts, PrThreads, Provider, ReviewItem, ReviewState, VoteMemory, VotedAt};
 use crate::source::{Pace, QueueRef, SourceError, SourcePoll, pace, retry_after, retry_at, throttled};
 
 const API: &str = "api-version=7.1";
@@ -111,6 +111,23 @@ struct ThreadComment {
     comment_type: Option<String>,
     #[serde(default)]
     is_deleted: bool,
+    author: Option<IdentityRef>,
+    content: Option<String>,
+    published_date: Option<DateTime<Utc>>,
+}
+
+/// The latest written comment that mentions me (`@<my id>`, as Azure DevOps stores a mention), unless I wrote a comment
+/// or voted since (a vote is a system comment of mine).
+fn mention(threads: &[Thread], my_id: &str) -> Option<Mention> {
+    let token = format!("<{my_id}>");
+    let comments = threads.iter().filter(|t| !t.is_deleted).flat_map(|t| &t.comments).filter(|c| !c.is_deleted);
+    score::pending_mention(comments.filter_map(|c| {
+        let author = c.author.as_ref()?;
+        let written = c.comment_type.as_deref() == Some("text");
+        // A GUID never runs on after its `>`, so any character may follow.
+        let mentions_me = written && score::mentions(c.content.as_deref().unwrap_or_default(), &token, |_| false);
+        Some((author.id.eq_ignore_ascii_case(my_id), mentions_me, author.display_name.as_str(), c.published_date?))
+    }))
 }
 
 /// Counts what people wrote; vote, push and other system threads don't count.
@@ -236,13 +253,13 @@ impl<'a> Client<'a> {
         }
     }
 
-    pub async fn threads(&self, project_id: &str, repo_id: &str, pr_id: i64) -> Result<PrThreads, SourceError> {
+    pub async fn threads(&self, project_id: &str, repo_id: &str, pr_id: i64, my_id: &str) -> Result<PrThreads, SourceError> {
         let url = format!(
             "https://dev.azure.com/{}/{project_id}/_apis/git/repositories/{repo_id}/pullRequests/{pr_id}/threads?{API}",
             self.org
         );
         let threads: List<Thread> = self.get(&url).await?;
-        Ok(PrThreads { comments: comment_stats(&threads.value), last_activity: last_activity(&threads.value) })
+        Ok(PrThreads { comments: comment_stats(&threads.value), last_activity: last_activity(&threads.value), mention: mention(&threads.value, my_id) })
     }
 }
 
@@ -270,7 +287,7 @@ pub fn digest(fetched: Fetched, memory: &mut VoteMemory, now: DateTime<Utc>) -> 
     let me = Me { id: &fetched.my_id, teams: &fetched.teams };
     let items = classify_all(&fetched.prs, &me, memory, now);
     let mine: HashSet<i64> = items.iter().map(|i| i.id).collect();
-    let branches: HashSet<&str> = items.iter().map(|i| i.branch.as_str()).collect();
+    let branches: HashSet<&str> = items.iter().map(|i| i.branch.as_str()).filter(|b| !crate::group::shared_name(b)).collect();
     let related = fetched
         .prs
         .iter()
@@ -300,7 +317,7 @@ pub fn digest(fetched: Fetched, memory: &mut VoteMemory, now: DateTime<Utc>) -> 
             (pr.pull_request_id, reference)
         })
         .collect();
-    SourcePoll { items, urls: fetched.urls, threads: fetched.threads, related, queue_refs, warning: None, queue_partial: false }
+    SourcePoll { items, urls: fetched.urls, threads: fetched.threads, related, queue_refs, warning: None, queue_partial: false, open: HashSet::new(), capped: false }
 }
 
 /// Who I am on Azure DevOps: my id, and the teams whose reviews count as mine.
@@ -462,6 +479,31 @@ pub(crate) mod tests {
         ]}"#;
         let threads: List<Thread> = serde_json::from_str(json).unwrap();
         assert_eq!(last_activity(&threads.value), Some("2026-11-09T15:30:00Z".parse().unwrap()));
+    }
+
+    #[test]
+    fn mention_latestWrittenMentionOfMyIdAfterMyLastComment() {
+        let json = r#"{"value":[
+            {"comments":[{"commentType":"text","author":{"id":"ANN","displayName":"Ann"},"content":"@<ME-ID> look","publishedDate":"2026-11-03T09:00:00Z"},
+                         {"commentType":"text","author":{"id":"me-id","displayName":"Me"},"content":"done","publishedDate":"2026-11-03T10:00:00Z"}]},
+            {"comments":[{"commentType":"text","author":{"id":"bob","displayName":"Bob"},"content":"again @<me-id>?","publishedDate":"2026-11-04T08:00:00Z"},
+                         {"commentType":"text","isDeleted":true,"author":{"id":"cy","displayName":"Cy"},"content":"@<me-id>","publishedDate":"2026-11-04T09:00:00Z"},
+                         {"commentType":"system","author":{"id":"dee","displayName":"Dee"},"content":"@<me-id> voted","publishedDate":"2026-11-04T10:00:00Z"},
+                         {"commentType":"text","author":{"id":"eve","displayName":"Eve"},"content":"@<other-id>","publishedDate":"2026-11-04T11:00:00Z"}]}
+        ]}"#;
+        let threads: List<Thread> = serde_json::from_str(json).unwrap();
+        assert_eq!(mention(&threads.value, ME), Some(Mention { by: "Bob".into(), at: "2026-11-04T08:00:00Z".parse().unwrap() }));
+        assert_eq!(mention(&threads.value[..1], ME), None, "I replied after Ann");
+    }
+
+    #[test]
+    fn mention_myVoteAfterIt_answersIt() {
+        let json = r#"{"value":[
+            {"comments":[{"commentType":"text","author":{"id":"ann","displayName":"Ann"},"content":"@<me-id> ok?","publishedDate":"2026-11-03T09:00:00Z"}]},
+            {"comments":[{"commentType":"system","author":{"id":"me-id","displayName":"Me"},"content":"Me voted 10","publishedDate":"2026-11-03T10:00:00Z"}]}
+        ]}"#;
+        let threads: List<Thread> = serde_json::from_str(json).unwrap();
+        assert_eq!(mention(&threads.value, ME), None);
     }
 
     #[test]
@@ -743,5 +785,24 @@ pub(crate) mod tests {
         assert_eq!((queued.project.as_str(), queued.repo_id.as_str(), queued.agent), ("Api", "repo-id", false));
         assert_eq!((queued.source_commit.as_deref(), queued.last_voted.as_deref()), (Some("sha1"), Some("sha0")));
         assert_eq!((poll.warning, poll.queue_partial), (None, false));
+    }
+
+    #[test]
+    fn digest_othersOnASharedBranchName_areNotRelated() {
+        let on_dev = |id, reviewers| {
+            let mut pr = pr(id, reviewers);
+            pr.source_ref_name = "refs/heads/dev".into();
+            pr
+        };
+        let fetched = Fetched {
+            prs: vec![on_dev(1, vec![reviewer(ME, 0, false, false)]), on_dev(2, vec![])],
+            my_id: ME.into(),
+            teams: teams(),
+            threads: HashMap::new(),
+            urls: HashMap::new(),
+        };
+        let poll = digest(fetched, &mut VoteMemory::new(), now());
+        assert_eq!(poll.items.iter().map(|i| i.id).collect::<Vec<_>>(), [1]);
+        assert!(poll.related.is_empty());
     }
 }

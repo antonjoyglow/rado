@@ -6,13 +6,15 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::score::{self, CommentStats, PrFacts, PrThreads, Provider, ReviewItem, ReviewState};
+use crate::score::{self, CommentStats, Mention, PrFacts, PrThreads, Provider, ReviewItem, ReviewState};
 use crate::source::{QueueRef, SourceError, SourcePoll, retry_after, retry_at, throttled};
 
 const ENDPOINT: &str = "https://api.github.com/graphql";
 
 /// Requested covers requests to me and to my teams; reviewed catches new pushes after my review; watched runs only
-/// when the workspace watches repos.
+/// when the workspace watches repos. Mentioned finds others' PRs that ever mentioned me; `talk` (there and on mine)
+/// says whether the latest mention came after my latest comment or review. Measured with `rateLimit(dryRun: true)`:
+/// 15 points without `talk` and mentioned, 21 with them, 26 with watched too.
 const QUERY: &str = r#"
 fragment pr on PullRequest {
   databaseId number title url isDraft createdAt updatedAt headRefName baseRefName headRefOid
@@ -25,11 +27,16 @@ fragment pr on PullRequest {
   reviewThreads(first: 100) { nodes { isResolved comments { totalCount } } }
   comments { totalCount }
 }
+fragment talk on PullRequest {
+  recentComments: comments(last: 20) { nodes { author { __typename login } body createdAt } }
+  recentReviews: reviews(last: 20) { nodes { author { __typename login } body submittedAt } }
+}
 query($watched: String!, $watching: Boolean!) {
   viewer { login }
   requested: search(query: "is:pr is:open archived:false review-requested:@me", type: ISSUE, first: 100) { issueCount nodes { ...pr } }
   reviewed: search(query: "is:pr is:open archived:false reviewed-by:@me", type: ISSUE, first: 100) { issueCount nodes { ...pr } }
-  mine: search(query: "is:pr is:open archived:false author:@me", type: ISSUE, first: 100) { issueCount nodes { ...pr } }
+  mine: search(query: "is:pr is:open archived:false author:@me", type: ISSUE, first: 100) { issueCount nodes { ...pr ...talk } }
+  mentioned: search(query: "is:pr is:open archived:false mentions:@me -author:@me sort:updated-desc", type: ISSUE, first: 50) { issueCount nodes { ...pr ...talk } }
   watched: search(query: $watched, type: ISSUE, first: 100) @include(if: $watching) { issueCount nodes { ...pr } }
 }"#;
 
@@ -60,6 +67,7 @@ struct Data {
     requested: Option<Search>,
     reviewed: Option<Search>,
     mine: Option<Search>,
+    mentioned: Option<Search>,
     /// Absent when no repos are watched; `Some(None)` when the search failed.
     #[serde(default, deserialize_with = "present")]
     watched: Option<Option<Search>>,
@@ -122,6 +130,22 @@ pub struct PullRequest {
     /// Only for the agent flag, so a missing or null list must not drop the PR.
     #[serde(default)]
     labels: Option<Nodes<Option<Label>>>,
+    /// The latest comments and reviews: only on the searches with `talk`. Only for mentions, so like `labels` a null
+    /// must not drop the PR.
+    #[serde(default)]
+    recent_comments: Option<Nodes<Option<Said>>>,
+    #[serde(default)]
+    recent_reviews: Option<Nodes<Option<Said>>>,
+}
+
+/// A comment, or a review's body; a review I haven't submitted has no time.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Said {
+    author: Option<Login>,
+    body: Option<String>,
+    #[serde(alias = "submittedAt")]
+    created_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +211,8 @@ pub struct Fetched {
     pub warning: Option<String>,
     /// Reviews waiting on me may be missing: an error, or a review search over 100 results.
     pub partial: bool,
+    /// Mentioned found more PRs than it returns.
+    capped: bool,
 }
 
 pub async fn fetch(token: &str, watched_repos: &[String]) -> Result<Fetched, SourceError> {
@@ -231,26 +257,36 @@ fn parse(body: &[u8]) -> Result<Fetched, String> {
     let messages = messages.join("; ");
     let failed = || if messages.is_empty() { "a search came back empty".to_string() } else { messages.clone() };
     let Some(data) = response.data else { return Err(failed()) };
-    let (Some(requested), Some(reviewed), Some(mine)) = (data.requested, data.reviewed, data.mine) else { return Err(failed()) };
+    let (Some(requested), Some(reviewed), Some(mine), Some(mentioned)) = (data.requested, data.reviewed, data.mine, data.mentioned) else {
+        return Err(failed());
+    };
     let watched = match data.watched {
         None => None,
         Some(None) => return Err(failed()),
         Some(Some(search)) => Some(search),
     };
+    // Mentioned runs over for anyone mentioned on many open PRs; sorted by update, its first 50 hold the recent
+    // mentions, so it never warns. The PRs past them are still open, though, so hidden ones aren't pruned.
+    let capped = mentioned.issue_count > 50;
     let truncated = [Some(&requested), Some(&reviewed), Some(&mine), watched.as_ref()].iter().flatten().any(|s| s.issue_count > 100);
-    // My own PRs never reach the review queue, so only errors or the other searches running over make it partial.
-    let partial = !messages.is_empty() || [Some(&requested), Some(&reviewed), watched.as_ref()].iter().flatten().any(|s| s.issue_count > 100);
+    // Mine counts too now: a mention on my own PR is queued.
+    let partial = !messages.is_empty() || truncated;
     let mut prs: Vec<(PullRequest, Found)> = Vec::new();
+    // The searches with `talk` first: a PR keeps the node of the first search that found it.
     let searches = [
-        (Some(requested), Found { requested: true, watched: false }),
-        (Some(reviewed), Found::default()),
+        (Some(mentioned), Found::default()),
         (Some(mine), Found::default()),
-        (watched, Found { requested: false, watched: true }),
+        (Some(requested), Found { requested: true, ..Found::default() }),
+        (Some(reviewed), Found::default()),
+        (watched, Found { watched: true, ..Found::default() }),
     ];
     for (search, found) in searches {
         for pr in search.into_iter().flat_map(Search::prs) {
             match prs.iter_mut().find(|(p, _)| p.database_id == pr.database_id) {
-                Some((_, seen)) => seen.watched |= found.watched,
+                Some((_, seen)) => {
+                    seen.requested |= found.requested;
+                    seen.watched |= found.watched;
+                }
                 None => prs.push((pr, found)),
             }
         }
@@ -262,7 +298,7 @@ fn parse(body: &[u8]) -> Result<Fetched, String> {
         (false, false) => Some(messages),
         (false, true) => Some(format!("{messages}; over 100 PRs in a search")),
     };
-    Ok(Fetched { viewer: data.viewer.login, prs, warning, partial })
+    Ok(Fetched { viewer: data.viewer.login, prs, warning, partial, capped })
 }
 
 /// The fetched PRs as a source poll. GitHub lists no related PRs.
@@ -274,6 +310,8 @@ pub fn digest(fetched: Fetched, now: DateTime<Utc>) -> SourcePoll {
         threads,
         related: Vec::new(),
         queue_refs: queue_refs(&fetched),
+        open: fetched.prs.iter().map(|(pr, _)| pr.database_id).collect(),
+        capped: fetched.capped,
         warning: fetched.warning.map(|w| format!("GitHub: {w}")),
         queue_partial: fetched.partial,
     }
@@ -285,12 +323,30 @@ fn items(fetched: &Fetched, now: DateTime<Utc>) -> (Vec<ReviewItem>, HashMap<i64
     let mut urls = HashMap::new();
     let mut threads = HashMap::new();
     for (pr, found) in &fetched.prs {
-        let Some(item) = classify(pr, *found, &fetched.viewer, now) else { continue };
+        let mention = mention(pr, &fetched.viewer).filter(|m| score::is_pending(m, now));
+        let Some(item) = classify(pr, *found, mention.is_some(), &fetched.viewer, now) else { continue };
         urls.insert(pr.database_id, pr.url.clone());
-        threads.insert(pr.database_id, pr_threads(pr));
+        threads.insert(pr.database_id, pr_threads(pr, mention));
         items.push(item);
     }
     (items, urls, threads)
+}
+
+/// The latest mention of me by a person in a comment or a review, unless I commented or reviewed since. Bots (a CLA
+/// or welcome bot greeting the author) don't count. Not the description: it never leaves the window of 20, so it would
+/// come back once my answer to it dropped out.
+fn mention(pr: &PullRequest, viewer: &str) -> Option<Mention> {
+    let is_me = |a: &Option<Login>| a.as_ref().is_some_and(|l| l.login.eq_ignore_ascii_case(viewer));
+    let says_me = |a: &Option<Login>, body: Option<&str>| {
+        let person = a.as_ref().is_none_or(|l| l.kind.as_deref() != Some("Bot"));
+        person && score::mentions(body.unwrap_or_default(), viewer, |c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    fn name(a: &Option<Login>) -> &str {
+        a.as_ref().map_or("ghost", |l| l.login.as_str())
+    }
+    let said = [&pr.recent_comments, &pr.recent_reviews].into_iter().flatten().flat_map(|n| &n.nodes).flatten();
+    let said = said.filter_map(|s| Some((is_me(&s.author), says_me(&s.author, s.body.as_deref()), name(&s.author), s.created_at?)));
+    score::pending_mention(said)
 }
 
 /// Labels that mark a PR as written by an agent, compared whole and without case.
@@ -323,7 +379,7 @@ fn my_last_vote<'a>(pr: &'a PullRequest, viewer: &str) -> Option<&'a Review> {
     pr.votes.nodes.iter().rev().find(|r| r.author.as_ref().is_some_and(|l| l.login.eq_ignore_ascii_case(viewer)))
 }
 
-fn classify(pr: &PullRequest, found: Found, viewer: &str, now: DateTime<Utc>) -> Option<ReviewItem> {
+fn classify(pr: &PullRequest, found: Found, mentioned: bool, viewer: &str, now: DateTime<Utc>) -> Option<ReviewItem> {
     let is = |login: &Option<Login>| login.as_ref().is_some_and(|l| l.login.eq_ignore_ascii_case(viewer));
     let votes = || pr.latest_opinionated_reviews.nodes.iter().filter(|r| matches!(r.state.as_str(), "APPROVED" | "CHANGES_REQUESTED"));
     // A repo that dismisses stale approvals on push turns my vote into DISMISSED, which counts as a push since it.
@@ -346,6 +402,8 @@ fn classify(pr: &PullRequest, found: Found, viewer: &str, now: DateTime<Utc>) ->
         if vote.state == "APPROVED" { ReviewState::Approved } else { ReviewState::WaitingOnAuthor }
     } else if found.watched {
         ReviewState::NeedsReview
+    } else if mentioned {
+        ReviewState::Mentioned
     } else {
         return None;
     };
@@ -368,7 +426,7 @@ fn classify(pr: &PullRequest, found: Found, viewer: &str, now: DateTime<Utc>) ->
     Some(score::review_item(facts, state, false, via_group, now))
 }
 
-fn pr_threads(pr: &PullRequest) -> PrThreads {
+fn pr_threads(pr: &PullRequest, mention: Option<Mention>) -> PrThreads {
     let threads = &pr.review_threads.nodes;
     PrThreads {
         comments: CommentStats {
@@ -376,6 +434,7 @@ fn pr_threads(pr: &PullRequest) -> PrThreads {
             open_threads: threads.iter().filter(|t| !t.is_resolved).count() as u32,
         },
         last_activity: Some(pr.updated_at),
+        mention,
     }
 }
 
@@ -436,9 +495,121 @@ pub(crate) mod tests {
             "viewer": { "login": "Me" },
             "requested": { "issueCount": requested.len(), "nodes": requested },
             "reviewed": { "issueCount": reviewed.len(), "nodes": reviewed },
-            "mine": { "issueCount": mine.len(), "nodes": mine }
+            "mine": { "issueCount": mine.len(), "nodes": mine },
+            "mentioned": { "issueCount": 0, "nodes": [] }
         }}))
         .unwrap()
+    }
+
+    fn with_mentioned(body: &[u8], nodes: Vec<serde_json::Value>) -> Vec<u8> {
+        let mut json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        json["data"]["mentioned"] = serde_json::json!({ "issueCount": nodes.len(), "nodes": nodes });
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    /// `node` with the `talk` fields: comments and reviews as (login, body, hours before `now()`).
+    fn talking(mut pr: serde_json::Value, comments: &[(&str, &str, i64)], reviews: &[(&str, &str, i64)]) -> serde_json::Value {
+        let said = |list: &[(&str, &str, i64)], at: &str| -> Vec<serde_json::Value> {
+            list.iter().map(|(login, body, hours)| serde_json::json!({ "author": { "login": login }, "body": body, at: (now() - chrono::Duration::hours(*hours)).to_rfc3339() })).collect()
+        };
+        pr["recentComments"] = serde_json::json!({ "nodes": said(comments, "createdAt") });
+        pr["recentReviews"] = serde_json::json!({ "nodes": said(reviews, "submittedAt") });
+        pr
+    }
+
+    fn polled(body: &[u8]) -> (Vec<ReviewItem>, HashMap<i64, PrThreads>) {
+        let (items, _, threads) = items(&parse(body).unwrap(), now());
+        (items, threads)
+    }
+
+    #[test]
+    fn mentionedOnAnotherPr_isMentionedWithWhoAndWhen() {
+        let pr = talking(node(1, "a", &[], &[]), &[("ann", "@me can you look?", 2)], &[]);
+        let (items, threads) = polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr]));
+        assert_eq!((items[0].state, items[0].tier), (ReviewState::Mentioned, score::Tier::Low));
+        assert_eq!(threads[&1].mention, Some(Mention { by: "ann".into(), at: now() - chrono::Duration::hours(2) }));
+    }
+
+    #[test]
+    fn mentionedThenIRepliedOrReviewed_isLeftOut() {
+        let commented = talking(node(1, "a", &[], &[]), &[("ann", "@me ?", 3), ("me", "done", 1)], &[]);
+        let reviewed = talking(node(2, "a", &[], &[]), &[("ann", "@me ?", 3)], &[("Me", "", 1)]);
+        assert!(polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![commented, reviewed])).0.is_empty());
+    }
+
+    #[test]
+    fn mentionInAReview_counts_andAnUnsubmittedReviewIsNoReply() {
+        let mut pr = talking(node(1, "a", &[], &[]), &[], &[("bo", "LGTM, but @me should look", 2)]);
+        pr["recentReviews"]["nodes"].as_array_mut().unwrap().push(serde_json::json!({ "author": { "login": "me" }, "body": "", "submittedAt": null }));
+        pr["body"] = "cc @me".into();
+        let (items, threads) = polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr]));
+        assert_eq!(items[0].state, ReviewState::Mentioned);
+        assert_eq!(threads[&1].mention.as_ref().map(|m| m.by.as_str()), Some("bo"), "the description doesn't count");
+    }
+
+    #[test]
+    fn requestedAndMentioned_staysNeedsReviewWithTheMention() {
+        let plain = node(1, "a", &[ME], &[]);
+        let pr = talking(plain.clone(), &[("ann", "@ME please", 1)], &[]);
+        let (items, threads) = polled(&with_mentioned(&body(vec![plain], vec![], vec![]), vec![pr]));
+        assert_eq!((items.len(), items[0].state, items[0].via_group), (1, ReviewState::NeedsReview, false));
+        assert!(threads[&1].mention.is_some());
+    }
+
+    #[test]
+    fn mentionOnMyOwnPr_staysMineWithTheMention() {
+        let pr = talking(node(1, "me", &[], &[]), &[("ann", "@me why?", 1)], &[]);
+        let (items, threads) = polled(&body(vec![], vec![], vec![pr]));
+        assert_eq!(items[0].state, ReviewState::Mine);
+        assert!(threads[&1].mention.is_some());
+    }
+
+    #[test]
+    fn myPrAlsoFoundByReviewed_keepsTheMentionFromMine() {
+        let plain = node(1, "me", &[], &[("x", "COMMENTED", "head")]);
+        let talking = talking(plain.clone(), &[("ann", "@me why?", 1)], &[]);
+        let (items, threads) = polled(&body(vec![], vec![plain], vec![talking]));
+        assert_eq!(items[0].state, ReviewState::Mine);
+        assert!(threads[&1].mention.is_some());
+    }
+
+    #[test]
+    fn botMentioningMe_isNoMention() {
+        let mut pr = talking(node(1, "me", &[], &[]), &[("cla-bot", "@me please sign the CLA", 1)], &[]);
+        pr["recentComments"]["nodes"][0]["author"]["__typename"] = "Bot".into();
+        assert!(polled(&body(vec![], vec![], vec![pr])).1[&1].mention.is_none());
+    }
+
+    #[test]
+    fn nullTalk_keepsThePr() {
+        let mut pr = talking(node(1, "a", &[], &[]), &[("ann", "@me ?", 1)], &[]);
+        pr["recentComments"]["nodes"].as_array_mut().unwrap().push(serde_json::Value::Null);
+        pr["recentReviews"]["nodes"] = serde_json::json!([{ "author": null, "body": null, "submittedAt": null }]);
+        let (items, threads) = polled(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr]));
+        assert_eq!(items.len(), 1);
+        assert!(threads[&1].mention.is_some());
+    }
+
+    #[test]
+    fn mentionedSearchOver50_neitherWarnsNorIsPartial_butIsCapped() {
+        let fetched = capped(&[]);
+        assert!(fetched.warning.is_none() && !fetched.partial && fetched.capped);
+        assert!(!requested(&[1]).capped);
+    }
+
+    /// A poll whose PRs all request my review directly, while the Mentioned search found over 50.
+    pub fn capped(ids: &[i64]) -> Fetched {
+        let mut json: serde_json::Value = serde_json::from_slice(&body(ids.iter().map(|&id| node(id, "a", &[ME], &[])).collect(), vec![], vec![])).unwrap();
+        json["data"]["mentioned"]["issueCount"] = 400.into();
+        parse(&serde_json::to_vec(&json).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn digest_answeredMention_isNotListedButIsOpen() {
+        let pr = talking(node(1, "bo", &[], &[]), &[("ann", "@Me look", 3), ("Me", "done", 2)], &[]);
+        let poll = digest(parse(&with_mentioned(&body(vec![], vec![], vec![]), vec![pr])).unwrap(), now());
+        assert!(poll.items.is_empty());
+        assert_eq!(poll.open, std::collections::HashSet::from([1]));
     }
 
     /// A poll whose PRs all request my review directly.
@@ -518,13 +689,13 @@ pub(crate) mod tests {
 
     #[test]
     fn nullSearch_failsWithGitHubsMessage() {
-        let body = br#"{"data":{"viewer":{"login":"me"},"requested":null,"reviewed":{"nodes":[]},"mine":{"nodes":[]}},"errors":[{"message":"timeout"}]}"#;
+        let body = br#"{"data":{"viewer":{"login":"me"},"requested":null,"reviewed":{"nodes":[]},"mine":{"nodes":[]},"mentioned":{"nodes":[]}},"errors":[{"message":"timeout"}]}"#;
         assert_eq!(parse(body).err().unwrap(), "timeout");
     }
 
     #[test]
     fn errorsNextToData_areAWarning() {
-        let body = br#"{"data":{"viewer":{"login":"me"},"requested":{"nodes":[]},"reviewed":{"nodes":[]},"mine":{"nodes":[]}},"errors":[{"message":"SAML enforcement"}]}"#;
+        let body = br#"{"data":{"viewer":{"login":"me"},"requested":{"nodes":[]},"reviewed":{"nodes":[]},"mine":{"nodes":[]},"mentioned":{"nodes":[]}},"errors":[{"message":"SAML enforcement"}]}"#;
         assert_eq!(parse(body).unwrap().warning.as_deref(), Some("SAML enforcement"));
     }
 
@@ -641,11 +812,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn manyOfMyOwnPrs_warnButDontMakeTheReviewsPartial() {
+    fn manyOfMyOwnPrs_warnAndMakeTheQueuePartial_sinceTheirMentionsAreQueued() {
         let mut json: serde_json::Value = serde_json::from_slice(&body(vec![], vec![], vec![node(1, "me", &[], &[])])).unwrap();
         json["data"]["mine"]["issueCount"] = 140.into();
         let fetched = parse(&serde_json::to_vec(&json).unwrap()).unwrap();
-        assert!(fetched.warning.is_some() && !fetched.partial);
+        assert!(fetched.warning.is_some() && fetched.partial);
         assert!(partial(&[1]).partial);
     }
 

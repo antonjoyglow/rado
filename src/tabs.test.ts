@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { ReviewItem } from "./api";
-import { defaultListTab, noReviews, restoreTab, SECTIONS, stepTab } from "./tabs";
+import { defaultListTab, inSection, noReviews, restoreTab, SECTIONS, stepTab } from "./tabs";
 
 const item = (over: Partial<ReviewItem>): ReviewItem => ({
   key: "pr:1", id: 1, provider: "ado", number: 1, title: "t", repo: "r", branch: "feature/x", members: [], newestAgeHours: 1, ticket: null, author: "a", target: "dev", releaseTarget: false, ageHours: 1,
   createdAt: "2026-11-04T11:00:00Z", updatedAt: null,
   required: false, viaGroup: false, draft: false, state: "needsReview", score: 50, tier: "normal", hidden: false, approvals: 0, objections: 0, comments: null,
-  actionable: true,
+  mention: null, actionable: true,
   ...over,
 });
 
@@ -42,6 +42,18 @@ describe("defaultListTab", () => {
   it("nothingInTheFirstThree_fallsBackToReview", () => {
     expect(defaultListTab([item({ state: "stale" }), item({ state: "waitingOnAuthor" })])).toBe("needsReview");
     expect(defaultListTab([])).toBe("needsReview");
+  });
+});
+
+describe("inSection", () => {
+  const mention = { by: "ann", at: "2026-11-04T10:00:00Z" };
+
+  it("mentions_holdsVisibleRowsWithAMention_besideTheirOwnTab", () => {
+    const approved = item({ state: "approved", mention });
+    expect(inSection(approved, "mentioned")).toBe(true);
+    expect(inSection(approved, "approved")).toBe(true);
+    expect(inSection(item({ state: "mentioned", mention, hidden: true }), "mentioned")).toBe(false);
+    expect(inSection(item({ state: "approved" }), "mentioned")).toBe(false);
   });
 });
 

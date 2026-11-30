@@ -130,7 +130,7 @@ export function mountList(root: HTMLElement): void {
   const closeButton = h("button", { class: "icon", type: "button", title: "Close", onclick: () => void api.hideList() }, "✕");
   const workspace = workspaceChip(() => showSettings(true, "workspaces"), switchTo);
 
-  // One tab per section, always all seven so they never move. Created once; renderBody updates them in place.
+  // One tab per section, always all eight so they never move. Created once; renderBody updates them in place.
   const tabs = SECTIONS.map((s) => {
     const count = h("span", { class: "n" });
     const tab = h("button", { class: "tab", id: `tab-${s.key}`, title: s.title }, s.label, count, h("span", { class: "next-dot", ariaHidden: "true" }));
