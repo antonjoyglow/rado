@@ -1,7 +1,7 @@
 //! Rado's e-ink API v1 as the device uses it: `GET /v1/list` and the actions, over plain HTTP/1.1, one request per
 //! connection. The list's contract is `ink/fixtures/list.json`, which Rado's tests write from its own types.
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::Deserialize;
 
 use crate::config::Config;
@@ -16,6 +16,32 @@ pub struct List {
     pub error: Option<String>,
     /// In Rado's rank order.
     pub rows: Vec<Row>,
+    /// None from a Rado older than TefterInk.
+    #[serde(default)]
+    pub tefter: Option<Tefter>,
+}
+
+/// TefterInk's to-dos by day, as Rado sorts them on the laptop's date.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Tefter {
+    /// The laptop's date, which the days count from.
+    pub date: NaiveDate,
+    /// Why Rado couldn't read the to-dos.
+    pub problem: Option<String>,
+    pub today: Vec<Todo>,
+    pub tomorrow: Vec<Todo>,
+    pub later: Vec<Todo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Todo {
+    pub id: String,
+    pub text: String,
+    pub note: String,
+    pub done: bool,
+    /// The day an item under Today was planned for, when that was before today.
+    pub carried_from: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -77,7 +103,7 @@ pub enum Fetched {
     Unauthorized,
 }
 
-/// What the device can ask Rado to do. All but `Refresh` act on one row.
+/// What the device can ask Rado to do. All but `Refresh` act on one row or to-do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Every PR of the row, in the browser chosen in Rado, with the tab-group tag.
@@ -88,6 +114,9 @@ pub enum Action {
     Hide,
     /// Rado polls now.
     Refresh,
+    /// Ticks or unticks a to-do, by its id.
+    Check,
+    Uncheck,
 }
 
 /// How Rado answered an action; its own error text comes back as the error.
@@ -112,7 +141,7 @@ pub fn list_request(config: &Config, etag: Option<&str>) -> String {
     request
 }
 
-/// The request for `action`, on the row `key` unless it is `Refresh`.
+/// The request for `action`, on the row or to-do `key` unless it is `Refresh`.
 pub fn action_request(config: &Config, action: Action, key: Option<&str>) -> String {
     let path = match action {
         Action::Open => "/v1/open",
@@ -120,6 +149,8 @@ pub fn action_request(config: &Config, action: Action, key: Option<&str>) -> Str
         Action::Draft => "/v1/draft",
         Action::Hide => "/v1/hide",
         Action::Refresh => "/v1/refresh",
+        Action::Check => "/v1/check",
+        Action::Uncheck => "/v1/uncheck",
     };
     let body = key.map(|key| serde_json::json!({ "key": key }).to_string()).unwrap_or_default();
     format!("{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", request(config, "POST", path), body.len())
@@ -222,10 +253,10 @@ mod tests {
         );
         assert!(action_request(&config, Action::Refresh, None).starts_with("POST /v1/refresh HTTP/1.1\r\n"));
         assert!(action_request(&config, Action::Refresh, None).ends_with("Content-Length: 0\r\n\r\n"));
-        let paths: Vec<String> = [Action::Open, Action::Ticket, Action::Draft]
+        let paths: Vec<String> = [Action::Open, Action::Ticket, Action::Draft, Action::Check, Action::Uncheck]
             .map(|a| action_request(&config, a, Some("pr:1")).split(' ').nth(1).unwrap().to_string())
             .into();
-        assert_eq!(paths, ["/v1/open", "/v1/ticket", "/v1/draft"]);
+        assert_eq!(paths, ["/v1/open", "/v1/ticket", "/v1/draft", "/v1/check", "/v1/uncheck"]);
     }
 
     #[test]
@@ -237,6 +268,21 @@ mod tests {
         let failed = response("HTTP/1.1 409 Conflict", r#"{"error":"That row's branch names no ticket"}"#);
         assert_eq!(parse_action_response(&failed), Err("That row's branch names no ticket".into()));
         assert_eq!(parse_action_response(&response("HTTP/1.1 404 Not Found", "")), Err("Rado answered 404".into()), "a Rado without actions");
+    }
+
+    #[test]
+    fn fixture_givesTheToDosByDay() {
+        let list: List = serde_json::from_str(FIXTURE).unwrap();
+        let tefter = list.tefter.expect("to-dos in the fixture");
+        let carried = tefter.today.iter().find(|t| t.carried_from.is_some()).expect("a carried to-do in the fixture");
+        assert!(!carried.done);
+        assert!(tefter.today.iter().any(|t| t.done) && !tefter.tomorrow.is_empty() && !tefter.later.is_empty());
+    }
+
+    #[test]
+    fn aListFromARadoWithoutTefter_hasNoToDos() {
+        let list: List = serde_json::from_str(r#"{"workspace":"W","counts":{"reviews":0,"mine":0},"lastRefreshed":null,"error":null,"rows":[]}"#).unwrap();
+        assert_eq!(list.tefter, None);
     }
 
     #[test]

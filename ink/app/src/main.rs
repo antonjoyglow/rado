@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ink_core::api::{Action, Tier as CoreTier};
 use ink_core::config;
-use ink_core::model::{Heat as CoreHeat, Model, View};
+use ink_core::model::{Heat as CoreHeat, Model, Screen, View};
 use net::{Command, Outcome};
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -100,6 +100,23 @@ fn run(config_path: &str) -> Result<(), slint::PlatformError> {
         }
     });
     ui.on_refresh(move || choose(Action::Refresh));
+    ui.on_switch_screen({
+        let (model, render, commands) = (model.clone(), render.clone(), commands.clone());
+        move || {
+            let screen = model.borrow_mut().switch_screen();
+            let _ = commands.send(Command::Tefter(screen == Screen::Tefter));
+            render();
+        }
+    });
+    ui.on_tap_todo({
+        let (model, render, commands) = (model.clone(), render.clone(), commands.clone());
+        move |id| {
+            if let Some((action, key)) = model.borrow_mut().tick(&id) {
+                let _ = commands.send(Command::Act(action, key));
+            }
+            render();
+        }
+    });
     ui.on_exit(|| {
         let _ = slint::quit_event_loop();
     });
@@ -187,6 +204,23 @@ fn draw(ui: &AppWindow, view: &View) {
                 let labels: Vec<SharedString> = sheet.actions.iter().map(|&(_, label)| label.into()).collect();
                 ui.set_sheet_actions(ModelRc::new(VecModel::from(labels)));
             }
+        }
+        View::Tefter(tefter) => {
+            ui.set_mode(Mode::Tefter);
+            ui.set_sheet_open(false);
+            ui.set_tefter_date(tefter.date.as_str().into());
+            ui.set_progress(tefter.progress.as_str().into());
+            let banners: Vec<SharedString> = tefter.banners.iter().map(|b| b.into()).collect();
+            ui.set_banners(ModelRc::new(VecModel::from(banners)));
+            let lines: Vec<Line> = tefter
+                .lines
+                .iter()
+                .map(|l| Line { id: l.id.as_str().into(), text: l.text.as_str().into(), note: l.note.as_str().into(), done: l.done, from: l.from.as_str().into() })
+                .collect();
+            ui.set_lines(ModelRc::new(VecModel::from(lines)));
+            ui.set_empty_text(tefter.empty.into());
+            ui.set_page(tefter.page as i32);
+            ui.set_pages(tefter.pages as i32);
         }
     }
 }

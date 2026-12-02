@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { Change } from "./bindings/Change";
 import type { ExtensionStatus } from "./bindings/ExtensionStatus";
 import type { InkStatus } from "./bindings/InkStatus";
 import type { Member } from "./bindings/Member";
@@ -9,6 +10,9 @@ import type { Workspace } from "./bindings/Workspace";
 
 // Generated from the Rust types by `cargo test` (ts-rs) into ./bindings; change them in Rust.
 export type { Browser } from "./bindings/Browser";
+export type { Bucket } from "./bindings/Bucket";
+export type { TefterView } from "./bindings/TefterView";
+export type { TodoView } from "./bindings/TodoView";
 export type { CounterStyle } from "./bindings/CounterStyle";
 export type { CustomTheme } from "./bindings/CustomTheme";
 export type { Provider } from "./bindings/Provider";
@@ -18,7 +22,7 @@ export type { Saved } from "./bindings/Saved";
 export type { Theme } from "./bindings/Theme";
 export type { Tier } from "./bindings/Tier";
 export type { Tracker } from "./bindings/Tracker";
-export type { ExtensionStatus, InkStatus, Member, Settings, Snapshot, Workspace };
+export type { Change, ExtensionStatus, InkStatus, Member, Settings, Snapshot, Workspace };
 
 /** Which PR, as people write it: provider plus the number shown as `!n` (Azure DevOps) or `#n` (GitHub). */
 export type PrRef = Pick<Member, "repo" | "provider" | "number">;
@@ -37,6 +41,7 @@ export const api = {
   openTicket: (key: string) => invoke<void>("open_ticket", { key }),
   copyRow: (key: string) => invoke<void>("copy_row", { key }),
   setHidden: (key: string, hidden: boolean) => invoke<void>("set_hidden", { key, hidden }),
+  changeTefter: (change: Change) => invoke<void>("change_tefter", { change }),
   savePat: (workspace: string, pat: string) => invoke<void>("save_pat", { workspace, pat }),
   saveGithubToken: (workspace: string, token: string) => invoke<void>("save_github_token", { workspace, token }),
   removePat: (workspace: string) => invoke<void>("remove_pat", { workspace }),

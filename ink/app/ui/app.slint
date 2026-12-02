@@ -43,7 +43,16 @@ export struct Item {
     draft: bool,
 }
 
-export enum Mode { setup, waiting, list }
+/// A day's heading when `id` is empty, else one to-do under it.
+export struct Line {
+    id: string,
+    text: string,
+    note: string,
+    done: bool,
+    from: string,
+}
+
+export enum Mode { setup, waiting, list, tefter }
 
 component Tag inherits Rectangle {
     in property <string> text;
@@ -180,6 +189,101 @@ component ItemLine inherits Rectangle {
     }
 }
 
+component TodoLine inherits Rectangle {
+    in property <Line> line;
+    callback tapped();
+    height: 26px;
+    Rectangle {
+        x: Type.margin;
+        y: parent.height - 1px;
+        width: parent.width - 2 * Type.margin;
+        height: 1px;
+        background: line.id == "" ? black : Ink.rule;
+    }
+    if line.id == "": Text {
+        x: Type.margin;
+        y: 8px;
+        text: line.text;
+        font-size: Type.body;
+        font-weight: 800;
+    }
+    if line.id != "": HorizontalLayout {
+        padding-left: Type.margin;
+        padding-right: Type.margin;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            // Filled when done: the device's fonts may have no tick glyph.
+            Rectangle {
+                width: 13px;
+                height: 13px;
+                border-radius: 2px;
+                border-width: 1.5px;
+                border-color: root.line.done ? Ink.muted : black;
+                background: root.line.done ? Ink.muted : white;
+            }
+        }
+        Text {
+            text: root.line.text;
+            color: root.line.done ? Ink.muted : black;
+            font-size: Type.title;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        // Capped, so a long note never squeezes the to-do out.
+        if root.line.note != "": Text {
+            text: root.line.note;
+            max-width: 140px;
+            color: Ink.muted;
+            font-size: Type.caption;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.line.from != "": VerticalLayout {
+            alignment: center;
+            Tag { text: root.line.from; fill: Ink.orange; }
+        }
+    }
+    TouchArea {
+        enabled: root.line.id != "";
+        clicked => { root.tapped(); }
+    }
+}
+
+component Pager inherits HorizontalLayout {
+    in property <int> page;
+    in property <int> pages;
+    callback turn(bool);
+    padding-left: Type.margin;
+    padding-right: Type.margin;
+    height: 28px;
+    VerticalLayout {
+        alignment: center;
+        Button {
+            text: "‹";
+            enabled: root.page > 1;
+            clicked => { root.turn(false); }
+        }
+    }
+    Text {
+        text: root.page + " / " + root.pages;
+        horizontal-stretch: 1;
+        font-family: "JetBrains Mono";
+        font-size: 9px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    VerticalLayout {
+        alignment: center;
+        Button {
+            text: "›";
+            enabled: root.page < root.pages;
+            clicked => { root.turn(true); }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     in property <Mode> mode;
     /// The setup problem, or what the app is doing before the first list.
@@ -203,6 +307,11 @@ export component AppWindow inherits Window {
     in property <bool> sheet-open;
     in property <string> sheet-title;
     in property <[string]> sheet-actions;
+    /// The to-do screen: the laptop's today, today's progress, and the lines.
+    in property <string> tefter-date;
+    in property <string> progress;
+    in property <[Line]> lines;
+    in property <string> empty-text;
     callback acknowledge();
     callback turn-page(bool);
     /// A tap on the nth line of the page.
@@ -211,6 +320,10 @@ export component AppWindow inherits Window {
     callback act(int);
     callback refresh();
     callback close-sheet();
+    /// Between the reviews and the to-dos.
+    callback switch-screen();
+    /// A tap on the to-do with this id.
+    callback tap-todo(string);
     callback exit();
 
     preferred-width: 363px;
@@ -246,7 +359,7 @@ export component AppWindow inherits Window {
                 spacing: 8px;
                 height: 30px;
                 Text {
-                    text: mode == Mode.list ? root.workspace : "Rado";
+                    text: mode == Mode.list ? root.workspace : mode == Mode.tefter ? "Tefter · " + root.tefter-date : "Rado";
                     horizontal-stretch: 1;
                     font-size: Type.body;
                     font-weight: 800;
@@ -265,6 +378,13 @@ export component AppWindow inherits Window {
                     Button {
                         text: "Refresh";
                         clicked => { root.refresh(); }
+                    }
+                }
+                if mode == Mode.list || mode == Mode.tefter: VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: mode == Mode.list ? "Tefter" : "Reviews";
+                        clicked => { root.switch-screen(); }
                     }
                 }
                 VerticalLayout {
@@ -420,34 +540,62 @@ export component AppWindow inherits Window {
                         tapped => { root.tap(index); }
                     }
                 }
-                if root.pages > 1: HorizontalLayout {
-                    padding-left: Type.margin;
-                    padding-right: Type.margin;
-                    height: 28px;
-                    VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: "‹";
-                            enabled: root.page > 1;
-                            clicked => { root.turn-page(false); }
-                        }
-                    }
+                if root.pages > 1: Pager {
+                    page: root.page;
+                    pages: root.pages;
+                    turn(forward) => { root.turn-page(forward); }
+                }
+            }
+
+            if mode == Mode.tefter: VerticalLayout {
+                for banner in root.banners: Rectangle {
+                    height: 18px;
+                    background: black;
                     Text {
-                        text: root.page + " / " + root.pages;
-                        horizontal-stretch: 1;
-                        font-family: "JetBrains Mono";
+                        text: banner;
+                        color: white;
                         font-size: 9px;
-                        horizontal-alignment: center;
+                        font-weight: 700;
+                        overflow: elide;
+                        x: Type.margin;
+                        width: parent.width - 2 * Type.margin;
                         vertical-alignment: center;
                     }
-                    VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: "›";
-                            enabled: root.page < root.pages;
-                            clicked => { root.turn-page(true); }
-                        }
+                }
+                if root.progress != "": HorizontalLayout {
+                    padding-left: Type.margin;
+                    padding-right: Type.margin;
+                    Text {
+                        height: 30px;
+                        text: root.progress;
+                        font-size: Type.mood;
+                        font-weight: 800;
+                        vertical-alignment: center;
                     }
+                }
+                if root.lines.length == 0: HorizontalLayout {
+                    padding-left: Type.margin;
+                    padding-right: Type.margin;
+                    Text {
+                        height: 60px;
+                        text: root.empty-text;
+                        font-size: Type.body;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    vertical-stretch: 1;
+                    for line in root.lines: TodoLine {
+                        line: line;
+                        tapped => { root.tap-todo(line.id); }
+                    }
+                }
+                if root.pages > 1: Pager {
+                    page: root.page;
+                    pages: root.pages;
+                    turn(forward) => { root.turn-page(forward); }
                 }
             }
         }

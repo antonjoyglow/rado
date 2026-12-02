@@ -1,15 +1,18 @@
 //! What the device knows, and the view it draws from that: a notifier for what waits on me, not a copy of the list
-//! window. The clock comes in as local time, so every time on screen is the device's.
+//! window, and TefterInk's to-dos on a screen of their own. The clock comes in as local time, so every time on screen
+//! is the device's; the to-dos' days are the laptop's.
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 
-use crate::api::{Acted, Action, Fetched, List, Row, Tab, Tier};
+use crate::api::{Acted, Action, Fetched, List, Row, Tab, Tefter, Tier, Todo};
 use crate::config::Config;
 
 /// Lines per page: ten one-line items and two banners fit the Era Color's 483 logical pixels.
 pub const ITEMS_PER_PAGE: usize = 10;
+/// The to-do screen has no counter block, so it fits more lines.
+pub const LINES_PER_PAGE: usize = 13;
 /// How long "Nothing new" answers a tap that had nothing to mark seen.
 const NOTHING_NEW_FOR: chrono::TimeDelta = chrono::TimeDelta::seconds(3);
 /// How long an action's outcome stays on screen.
@@ -55,6 +58,15 @@ pub struct Model {
     pending: Option<(Action, &'static str)>,
     /// An action's outcome, and until when it shows.
     notice: Option<(String, DateTime<FixedOffset>)>,
+    screen: Screen,
+    tefter_page: usize,
+}
+
+/// The two screens the header's button switches between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Reviews,
+    Tefter,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +76,33 @@ pub enum View {
     /// No list yet.
     Waiting { text: String },
     List(Box<ListView>),
+    Tefter(Box<TefterView>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TefterView {
+    /// "Wed 2 Dec": the laptop's today.
+    pub date: String,
+    /// "2 of 5 done" for today, or empty when nothing is planned for today.
+    pub progress: String,
+    pub banners: Vec<String>,
+    pub lines: Vec<Line>,
+    /// Why there are no lines: nothing planned, or a Rado without to-dos.
+    pub empty: &'static str,
+    pub page: usize,
+    pub pages: usize,
+}
+
+/// A day's heading, or one to-do under it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    /// Empty for a heading; what a tap sends Rado for a to-do.
+    pub id: String,
+    pub text: String,
+    pub note: String,
+    pub done: bool,
+    /// "FROM MON" on an open item carried over from an earlier day.
+    pub from: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,7 +176,32 @@ impl Model {
             sheet: None,
             pending: None,
             notice: None,
+            screen: Screen::Reviews,
+            tefter_page: 0,
         }
+    }
+
+    /// The screen now shown.
+    pub fn switch_screen(&mut self) -> Screen {
+        self.screen = match self.screen {
+            Screen::Reviews => Screen::Tefter,
+            Screen::Tefter => Screen::Reviews,
+        };
+        self.sheet = None;
+        self.screen
+    }
+
+    /// A tap on the to-do `id`, as drawn, ticks it or unticks it in Rado: the network thread gets what to send. The line
+    /// changes only once Rado has it and the list is fetched again. Nothing while another action is on its way.
+    pub fn tick(&mut self, id: &str) -> Option<(Action, Option<String>)> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let done = self.tefter().into_iter().flat_map(|t| [&t.today, &t.tomorrow, &t.later]).flatten().find(|t| t.id == id)?.done;
+        let (action, text) = if done { (Action::Uncheck, "Back on the list") } else { (Action::Check, "Ticked off") };
+        self.pending = Some((action, text));
+        self.notice = None;
+        Some((action, Some(id.to_string())))
     }
 
     /// A tap on the `index`th line of the page opens its action sheet, unless an action is still on its way.
@@ -177,8 +241,8 @@ impl Model {
     }
 
     /// Rado answered the action on its way, or couldn't be reached. True when the list should be fetched now: when
-    /// the row was gone, which reloads instead of showing an error, and after any hide, so the item leaves the page,
-    /// since a hide that failed to save or whose answer was lost may still have happened.
+    /// the row was gone, which reloads instead of showing an error, and after any hide or tick, so the page shows what
+    /// Rado has, since one that failed to save or whose answer was lost may still have happened.
     pub fn acted(&mut self, result: Result<Acted, Failure>, now: DateTime<FixedOffset>) -> bool {
         let Some((action, done)) = self.pending.take() else {
             return false;
@@ -194,7 +258,7 @@ impl Model {
             Err(Failure::Unreachable) => "Couldn't reach Rado".to_string(),
         };
         self.notice = Some((text, now + NOTICE_FOR));
-        action == Action::Hide
+        matches!(action, Action::Hide | Action::Check | Action::Uncheck)
     }
 
     pub fn fetched(&mut self, fetched: Fetched, now: DateTime<FixedOffset>) {
@@ -209,6 +273,7 @@ impl Model {
                     self.seen.retain(|seen| waiting.contains(seen));
                 }
                 self.page = self.page.min(self.pages() - 1);
+                self.tefter_page = self.tefter_page.min(self.tefter_pages() - 1);
             }
             Fetched::NotModified => {}
             Fetched::Unauthorized => {
@@ -238,9 +303,17 @@ impl Model {
         self.waiting().iter().map(|r| seen_key(r)).collect()
     }
 
-    /// Turns a page forward or back, staying within the pages.
+    /// Turns a page of the screen shown forward or back, staying within the pages.
     pub fn turn_page(&mut self, forward: bool) {
-        self.page = if forward { (self.page + 1).min(self.pages() - 1) } else { self.page.saturating_sub(1) };
+        let pages = match self.screen {
+            Screen::Reviews => self.pages(),
+            Screen::Tefter => self.tefter_pages(),
+        };
+        let page = match self.screen {
+            Screen::Reviews => &mut self.page,
+            Screen::Tefter => &mut self.tefter_page,
+        };
+        *page = if forward { (*page + 1).min(pages - 1) } else { page.saturating_sub(1) };
     }
 
     pub fn view(&self, now: DateTime<FixedOffset>) -> View {
@@ -260,23 +333,10 @@ impl Model {
             };
             return View::Waiting { text };
         };
-        let mut banners = Vec::new();
-        // An action's banner takes the offline one's place for a while, so two banners still fit.
-        if self.pending.is_some() {
-            banners.push(SENDING.to_string());
-        } else if let Some((text, until)) = &self.notice
-            // Bounded both ways, as "Nothing new" is.
-            && now < *until
-            && *until - now <= NOTICE_FOR
-        {
-            banners.push(text.clone());
-        } else if let (Link::Failing(failure), Some(heard_at)) = (&self.link, self.heard_at) {
-            let from = heard_at.with_timezone(&now.timezone()).format("%H:%M");
-            banners.push(match failure {
-                Failure::Unreachable => format!("Offline, list from {from}"),
-                Failure::Answer(text) => format!("{text} · list from {from}"),
-            });
+        if self.screen == Screen::Tefter {
+            return View::Tefter(Box::new(self.tefter_view(list, now)));
         }
+        let mut banners = self.banners(now);
         banners.extend(list.error.clone());
         let items = self.waiting();
         let reviews_waiting: Vec<Tier> = items.iter().filter(|r| r.tab != Tab::Mine).map(|r| r.tier).collect();
@@ -345,6 +405,72 @@ impl Model {
         }))
     }
 
+    /// An action's progress or outcome, else the offline banner. An action's banner takes the offline one's place for
+    /// a while, so two banners still fit.
+    fn banners(&self, now: DateTime<FixedOffset>) -> Vec<String> {
+        let mut banners = Vec::new();
+        if self.pending.is_some() {
+            banners.push(SENDING.to_string());
+        } else if let Some((text, until)) = &self.notice
+            // Bounded both ways, as "Nothing new" is.
+            && now < *until
+            && *until - now <= NOTICE_FOR
+        {
+            banners.push(text.clone());
+        } else if let (Link::Failing(failure), Some(heard_at)) = (&self.link, self.heard_at) {
+            let from = heard_at.with_timezone(&now.timezone()).format("%H:%M");
+            banners.push(match failure {
+                Failure::Unreachable => format!("Offline, list from {from}"),
+                Failure::Answer(text) => format!("{text} · list from {from}"),
+            });
+        }
+        banners
+    }
+
+    fn tefter(&self) -> Option<&Tefter> {
+        self.list.as_ref().and_then(|l| l.tefter.as_ref())
+    }
+
+    /// Each day with to-dos: its heading, then its to-dos in Rado's order.
+    fn lines(&self) -> Vec<Line> {
+        let Some(tefter) = self.tefter() else { return Vec::new() };
+        let mut lines = Vec::new();
+        for (day, todos) in [("Today", &tefter.today), ("Tomorrow", &tefter.tomorrow), ("Later", &tefter.later)] {
+            if todos.is_empty() {
+                continue;
+            }
+            lines.push(Line { id: String::new(), text: day.into(), note: String::new(), done: false, from: String::new() });
+            lines.extend(todos.iter().map(|t| line(t, tefter.date)));
+        }
+        lines
+    }
+
+    fn tefter_pages(&self) -> usize {
+        self.lines().len().div_ceil(LINES_PER_PAGE).max(1)
+    }
+
+    /// Rado's source error is about the reviews, so it stays off this screen; why the to-dos couldn't be read shows.
+    fn tefter_view(&self, list: &List, now: DateTime<FixedOffset>) -> TefterView {
+        let mut banners = self.banners(now);
+        let (date, today, empty) = match &list.tefter {
+            None => (String::new(), &[][..], "Update Rado on the laptop to see your to-dos here."),
+            Some(t) => {
+                banners.extend(t.problem.clone());
+                (t.date.format("%a %-d %b").to_string(), &t.today[..], "Nothing planned. Add to-dos in Rado's Tefter tab on the laptop.")
+            }
+        };
+        let done = today.iter().filter(|t| t.done).count();
+        TefterView {
+            date,
+            progress: if today.is_empty() { String::new() } else { format!("{done} of {} done", today.len()) },
+            banners,
+            lines: self.lines().into_iter().skip(self.tefter_page * LINES_PER_PAGE).take(LINES_PER_PAGE).collect(),
+            empty,
+            page: self.tefter_page + 1,
+            pages: self.tefter_pages(),
+        }
+    }
+
     /// What the counter counts, reviews first and then my own PRs, each in Rado's order.
     fn waiting(&self) -> Vec<&Row> {
         let rows: Vec<&Row> = self.list.iter().flat_map(|l| &l.rows).filter(|r| r.waiting).collect();
@@ -355,6 +481,15 @@ impl Model {
     fn pages(&self) -> usize {
         self.waiting().len().div_ceil(ITEMS_PER_PAGE).max(1)
     }
+}
+
+fn line(todo: &Todo, today: NaiveDate) -> Line {
+    let from = match todo.carried_from {
+        Some(day) if !todo.done && today - day < chrono::TimeDelta::days(7) => format!("FROM {}", day.format("%a")),
+        Some(day) if !todo.done => format!("FROM {}", day.format("%-d %b")),
+        _ => String::new(),
+    };
+    Line { id: todo.id.clone(), text: todo.text.clone(), note: todo.note.clone(), done: todo.done, from: from.to_uppercase() }
 }
 
 fn seen_key(row: &Row) -> (String, Tab) {
@@ -374,6 +509,36 @@ fn age(hours: i64) -> String {
 mod tests {
     use super::*;
     use crate::api::{Counts, Draft};
+
+    fn todo(id: &str, done: bool, carried_from: Option<NaiveDate>) -> Todo {
+        Todo { id: id.into(), text: format!("To-do {id}"), note: String::new(), done, carried_from }
+    }
+
+    /// Today the 25th: `a` from the 23rd, done `b`, open `c`; `d` tomorrow; `e` later.
+    fn tefter() -> Tefter {
+        Tefter {
+            date: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            problem: None,
+            today: vec![todo("a", false, NaiveDate::from_ymd_opt(2026, 11, 23)), todo("b", true, None), todo("c", false, None)],
+            tomorrow: vec![todo("d", false, None)],
+            later: vec![todo("e", false, None)],
+        }
+    }
+
+    fn on_tefter(model: &mut Model) {
+        model.switch_screen();
+    }
+
+    fn page(model: &Model, now: &str) -> TefterView {
+        match model.view(at(now)) {
+            View::Tefter(view) => *view,
+            other => panic!("not the to-dos: {other:?}"),
+        }
+    }
+
+    fn texts(view: &TefterView) -> Vec<&str> {
+        view.lines.iter().map(|l| l.text.as_str()).collect()
+    }
 
     fn at(hm: &str) -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339(&format!("2026-11-25T{hm}:00+02:00")).unwrap()
@@ -405,6 +570,7 @@ mod tests {
                 last_refreshed: Some(at("14:10")),
                 error: None,
                 rows,
+                tefter: Some(tefter()),
             }),
             etag: Some("\"1\"".into()),
         }
@@ -442,6 +608,75 @@ mod tests {
         assert_eq!((first.age.as_str(), first.tier, first.draft, first.new), ("1d", Tier::Urgent, true, false));
         assert!(view.items[1].re_review);
         assert!(view.items[3].yours);
+    }
+
+    #[test]
+    fn tefter_listsEachDaysHeadingThenItsToDos_withTodaysProgress() {
+        let mut model = loaded(vec![]);
+        on_tefter(&mut model);
+        let view = page(&model, "14:12");
+        assert_eq!((view.date.as_str(), view.progress.as_str()), ("Wed 25 Nov", "1 of 3 done"));
+        assert_eq!(texts(&view), ["Today", "To-do a", "To-do b", "To-do c", "Tomorrow", "To-do d", "Later", "To-do e"]);
+        assert_eq!((view.lines[0].id.as_str(), view.lines[1].from.as_str(), view.lines[2].done), ("", "FROM MON", true));
+        assert_eq!((view.page, view.pages), (1, 1));
+    }
+
+    #[test]
+    fn tefter_anItemCarriedForAWeek_namesItsDate() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        assert_eq!(line(&todo("a", false, NaiveDate::from_ymd_opt(2026, 11, 18)), day).from, "FROM 18 NOV");
+        assert_eq!(line(&todo("a", true, NaiveDate::from_ymd_opt(2026, 11, 24)), day).from, "", "done: nothing to carry");
+    }
+
+    #[test]
+    fn tefter_fromARadoWithoutToDos_saysToUpdateRado() {
+        let mut model = Model::new(Ok(config()));
+        let Fetched::Changed { mut list, etag } = list_of(vec![]) else { unreachable!() };
+        list.tefter = None;
+        model.fetched(Fetched::Changed { list, etag }, at("14:12"));
+        on_tefter(&mut model);
+        let view = page(&model, "14:12");
+        assert_eq!((view.lines.len(), view.empty), (0, "Update Rado on the laptop to see your to-dos here."));
+    }
+
+    #[test]
+    fn tefter_rowsOfToDos_turnPagesOfTheirOwn() {
+        let mut model = loaded(vec![row("r", Tab::Other, true)]);
+        let Fetched::Changed { mut list, etag } = list_of(vec![row("r", Tab::Other, true)]) else { unreachable!() };
+        list.tefter.as_mut().unwrap().later = (0..20).map(|i| todo(&format!("l{i}"), false, None)).collect();
+        model.fetched(Fetched::Changed { list, etag }, at("14:12"));
+        on_tefter(&mut model);
+        model.turn_page(true);
+        let view = page(&model, "14:12");
+        assert_eq!((view.page, view.pages, view.lines.len()), (2, 3, LINES_PER_PAGE), "27 lines: 4 today, 2 tomorrow, 21 later");
+        model.switch_screen();
+        assert_eq!(shown(&model, "14:12").page, 1, "the reviews keep their page");
+    }
+
+    #[test]
+    fn tick_sendsCheckOrUncheckForTheToDoTapped_thenReloadsWhateverRadoSaid() {
+        let mut model = loaded(vec![]);
+        on_tefter(&mut model);
+        assert_eq!(model.tick("a"), Some((Action::Check, Some("a".into()))));
+        assert_eq!(page(&model, "14:12").banners, [SENDING]);
+        assert_eq!(model.tick("b"), None, "one action at a time");
+        assert!(model.acted(Ok(Acted::Done), at("14:12")));
+        assert_eq!(page(&model, "14:12").banners, ["Ticked off"]);
+
+        assert_eq!(model.tick("b"), Some((Action::Uncheck, Some("b".into()))));
+        assert!(model.acted(Err(Failure::Unreachable), at("14:13")), "an answer lost on the way may hide a tick that happened");
+        assert_eq!(page(&model, "14:13").banners, ["Couldn't reach Rado"]);
+        assert_eq!(model.tick("gone"), None);
+    }
+
+    #[test]
+    fn tefter_problemReadingTheToDos_isABanner() {
+        let mut model = Model::new(Ok(config()));
+        let Fetched::Changed { mut list, etag } = list_of(vec![]) else { unreachable!() };
+        list.tefter.as_mut().unwrap().problem = Some("Rado couldn't read your to-dos".into());
+        model.fetched(Fetched::Changed { list, etag }, at("14:12"));
+        on_tefter(&mut model);
+        assert_eq!(page(&model, "14:12").banners, ["Rado couldn't read your to-dos"]);
     }
 
     #[test]

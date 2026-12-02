@@ -597,9 +597,19 @@ pub(crate) mod tests {
         assert!(!requested(&[1]).capped);
     }
 
+    /// A PR asking for my review, updated an hour ago. The session's tests file polls at the real time, where a fixed
+    /// date would turn the PR quiet three weeks later.
+    fn recent(id: i64) -> serde_json::Value {
+        let mut node = node(id, "a", &[ME], &[]);
+        let at = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        node["createdAt"] = at.clone().into();
+        node["updatedAt"] = at.into();
+        node
+    }
+
     /// A poll whose PRs all request my review directly, while the Mentioned search found over 50.
     pub fn capped(ids: &[i64]) -> Fetched {
-        let mut json: serde_json::Value = serde_json::from_slice(&body(ids.iter().map(|&id| node(id, "a", &[ME], &[])).collect(), vec![], vec![])).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&body(ids.iter().map(|&id| recent(id)).collect(), vec![], vec![])).unwrap();
         json["data"]["mentioned"]["issueCount"] = 400.into();
         parse(&serde_json::to_vec(&json).unwrap()).unwrap()
     }
@@ -614,7 +624,7 @@ pub(crate) mod tests {
 
     /// A poll whose PRs all request my review directly.
     pub fn requested(ids: &[i64]) -> Fetched {
-        parse(&body(ids.iter().map(|&id| node(id, "a", &[ME], &[])).collect(), vec![], vec![])).unwrap()
+        parse(&body(ids.iter().map(|&id| recent(id)).collect(), vec![], vec![])).unwrap()
     }
 
     fn ranked(body: &[u8]) -> Vec<ReviewItem> {
@@ -822,7 +832,7 @@ pub(crate) mod tests {
 
     /// A poll whose PRs all request my review directly, from a search over 100 results.
     pub fn partial(ids: &[i64]) -> Fetched {
-        let mut json: serde_json::Value = serde_json::from_slice(&body(ids.iter().map(|&id| node(id, "a", &[ME], &[])).collect(), vec![], vec![])).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&body(ids.iter().map(|&id| recent(id)).collect(), vec![], vec![])).unwrap();
         json["data"]["requested"]["issueCount"] = 140.into();
         parse(&serde_json::to_vec(&json).unwrap()).unwrap()
     }

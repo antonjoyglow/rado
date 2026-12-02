@@ -18,6 +18,7 @@ use crate::group::{self, Counts, ReviewRow};
 use crate::score::{ReviewState, Tier};
 use crate::session::Session;
 use crate::store::Secrets;
+use crate::tefter::{self, TefterView};
 
 pub const PORT: u16 = 7878;
 const TOKEN_KEY: &str = "ink-token";
@@ -36,6 +37,7 @@ pub struct List {
     last_refreshed: Option<DateTime<Utc>>,
     error: Option<String>,
     rows: Vec<Row>,
+    tefter: TefterView,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,7 +108,7 @@ impl From<ReviewRow> for Row {
     }
 }
 
-pub fn list(session: &Session) -> List {
+pub fn list(session: &Session, today: chrono::NaiveDate) -> List {
     let status = session.status();
     let mut rows = status.items;
     // The list window shows its Mine tab newest first (`newestFirst` in `src/format.ts`); the other rows keep their places.
@@ -122,6 +124,11 @@ pub fn list(session: &Session) -> List {
         last_refreshed: status.last_refreshed,
         error: status.error.as_deref().map(|e| without_links(&without_paths(e, session.data_dir()))),
         rows: rows.into_iter().map(Row::from).collect(),
+        tefter: {
+            let mut tefter = session.tefter(today);
+            tefter.problem = tefter.problem.map(|p| without_paths(&p, session.data_dir()));
+            tefter
+        },
     }
 }
 
@@ -191,7 +198,7 @@ impl Response {
     }
 }
 
-/// The row an action is for, by the key `GET /v1/list` gave it.
+/// The row or to-do an action is for, by the key or id `GET /v1/list` gave it.
 #[derive(Deserialize)]
 struct RowAction {
     key: String,
@@ -206,7 +213,8 @@ pub fn handle(rado: &impl Rado, token: Option<&str>, request: &Request) -> Respo
     let path = request.path.split('?').next().unwrap_or_default();
     match (request.method.as_str(), path) {
         ("GET", "/v1/list") => {
-            let body = serde_json::to_string(&rado.read(list)).expect("serializable");
+            let today = tefter::today();
+            let body = serde_json::to_string(&rado.read(|s| list(s, today))).expect("serializable");
             let mut hasher = DefaultHasher::new();
             body.hash(&mut hasher);
             let etag = format!("\"{:016x}\"", hasher.finish());
@@ -230,7 +238,24 @@ pub fn handle(rado: &impl Rado, token: Option<&str>, request: &Request) -> Respo
                 s.row(&a.key).map(|_| s.set_hidden(&a.key, true).map_err(|_| "Changed, but not saved: Rado couldn't save the hidden list".to_string()))
             })),
         },
+        ("POST", "/v1/check") => tick(rado, request, true),
+        ("POST", "/v1/uncheck") => tick(rado, request, false),
         _ => Response::error(404, "not found"),
+    }
+}
+
+/// Ticks or unticks the to-do whose id is the request's key. The rest of a save error is a path on the laptop.
+fn tick(rado: &impl Rado, request: &Request, done: bool) -> Response {
+    let RowAction { key } = match body(request) {
+        Ok(action) => action,
+        Err(response) => return response,
+    };
+    let change = tefter::Change::Done { id: key, done };
+    match rado.change(|s| if s.tefter_readable() { s.change_tefter(change, tefter::today()).map_err(Some) } else { Err(None) }) {
+        Err(None) => Response::error(409, "Rado couldn't read your to-dos; restart Rado on the laptop"),
+        Err(Some(e)) if e == tefter::GONE => Response::error(410, &e),
+        Err(Some(_)) => Response::error(409, "Changed, but not saved: Rado couldn't save the to-dos"),
+        Ok(()) => Response::empty(204),
     }
 }
 
@@ -642,6 +667,9 @@ mod tests {
         }
     }
 
+    /// The day the fixture's to-dos are listed on.
+    const DAY: chrono::NaiveDate = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+
     fn refreshed() -> DateTime<Utc> {
         "2026-11-25T09:30:00Z".parse().unwrap()
     }
@@ -692,7 +720,15 @@ mod tests {
         ];
         let urls = items.iter().map(|i| (i.id, format!("https://example.test/pr/{}", i.id))).collect();
         let drafts = HashMap::from([(1, Some("https://drafts.example.test/1".to_string())), (3, None)]);
-        let (session, dir) = crate::session::tests::listing(&format!("ink-{name}"), items, urls, drafts, refreshed());
+        let (mut session, dir) = crate::session::tests::listing(&format!("ink-{name}"), items, urls, drafts, refreshed());
+        let todo = |id: &str, text: &str, day: Option<chrono::NaiveDate>, done_on| tefter::Todo { id: id.into(), text: text.into(), note: String::new(), day, done_on };
+        session.set_tefter(vec![
+            todo("t1", "Call the bank", DAY.pred_opt(), None),
+            tefter::Todo { note: "before 11:00".into(), ..todo("t2", "Pick up the parcel", Some(DAY), None) },
+            todo("t3", "Water the plants", Some(DAY), Some(DAY)),
+            todo("t4", "Book the dentist", DAY.succ_opt(), None),
+            todo("t5", "Read the release notes", None, None),
+        ]);
         Arc::new(Fake { session: Mutex::new(session), opened: Mutex::new(Vec::new()), _dir: dir })
     }
 
@@ -810,7 +846,7 @@ mod tests {
         let bearer = format!("Bearer {TOKEN}");
         let attempts = [(Some(TOKEN), None), (Some(TOKEN), Some("Bearer wrong")), (Some(TOKEN), Some(TOKEN)), (None, Some(bearer.as_str())), (None, Some("Bearer "))];
         for (token, header) in attempts {
-            for path in ["/v1/list", "/v1/refresh", "/v1/open", "/v1/ticket", "/v1/draft", "/v1/hide", "/elsewhere"] {
+            for path in ["/v1/list", "/v1/refresh", "/v1/open", "/v1/ticket", "/v1/draft", "/v1/hide", "/v1/check", "/v1/uncheck", "/elsewhere"] {
                 for method in ["GET", "POST"] {
                     let req = Request { authorization: header.map(String::from), ..post(path, json!({ "key": "pr:4" })) }.with_method(method);
                     let response = handle(&rado, token, &req);
@@ -875,6 +911,57 @@ mod tests {
         assert_eq!(get_list(&rado)["counts"], json!({ "reviews": 3, "mine": 1 }));
     }
 
+    fn todo<'a>(list: &'a Value, id: &str) -> &'a Value {
+        ["today", "tomorrow", "later"].iter().flat_map(|day| list["tefter"][day].as_array().unwrap()).find(|t| t["id"] == id).unwrap()
+    }
+
+    #[test]
+    fn list_carriesTheToDosByDay() {
+        let tefter = &fake("tefter").read(|s| serde_json::to_value(list(s, DAY)).unwrap())["tefter"];
+        let ids = |day: &str| tefter[day].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!((ids("today"), ids("tomorrow"), ids("later")), (vec!["t1".to_string(), "t2".into(), "t3".into()], vec!["t4".to_string()], vec!["t5".to_string()]));
+        assert_eq!(tefter["today"][0], json!({ "id": "t1", "text": "Call the bank", "note": "", "done": false, "carriedFrom": "2026-11-24" }));
+        assert_eq!((&tefter["date"], &tefter["problem"]), (&json!("2026-11-25"), &Value::Null));
+    }
+
+    #[test]
+    fn checkAndUncheck_tickTheToDo() {
+        let rado = fake("check");
+        assert_eq!(send(&rado, &post("/v1/check", json!({ "key": "t2" }))), Response { status: 204, etag: None, body: None });
+        assert_eq!(todo(&get_list(&rado), "t2")["done"], true);
+        assert_eq!(send(&rado, &post("/v1/uncheck", json!({ "key": "t2" }))).status, 204);
+        assert_eq!(todo(&get_list(&rado), "t2")["done"], false);
+    }
+
+    #[test]
+    fn check_unknownToDo_isGone() {
+        let rado = fake("check-gone");
+        let response = send(&rado, &post("/v1/check", json!({ "key": "t9" })));
+        assert_eq!((response.status, response.body.as_deref()), (410, Some(r#"{"error":"That to-do is gone"}"#)));
+    }
+
+    #[test]
+    fn check_changedButNotSaved_saysSoWithoutTheLaptopsPaths() {
+        let rado = fake("check-unsaved");
+        std::fs::create_dir_all(rado._dir.0.join("tefter.json")).unwrap();
+        let response = send(&rado, &post("/v1/check", json!({ "key": "t2" })));
+        assert_eq!((response.status, response.body.as_deref()), (409, Some(r#"{"error":"Changed, but not saved: Rado couldn't save the to-dos"}"#)));
+        assert_eq!(todo(&get_list(&rado), "t2")["done"], true);
+    }
+
+    #[test]
+    fn unreadableToDos_showTheFileNotTheLaptopsFolders_andRefuseATick() {
+        let rado = fake("check-unreadable");
+        rado.change(|s| {
+            let path = s.data_dir().join("tefter.json");
+            s.set_unreadable_tefter(format!("Cannot read {}: in use", path.display()));
+        });
+        let problem = get_list(&rado)["tefter"]["problem"].as_str().unwrap().to_string();
+        assert!(problem.starts_with("Rado couldn't read your to-dos (Cannot read tefter.json: in use)"), "{problem}");
+        let response = send(&rado, &post("/v1/check", json!({ "key": "t2" })));
+        assert_eq!((response.status, response.body.as_deref()), (409, Some(r#"{"error":"Rado couldn't read your to-dos; restart Rado on the laptop"}"#)));
+    }
+
     #[test]
     fn refresh_asksTheSessionForAPollNow() {
         let rado = fake("refresh");
@@ -895,7 +982,7 @@ mod tests {
         let rado = fake("bad");
         assert_eq!(send(&rado, &post("/v1/hide", json!({ "row": "pr:4" }))).status, 400);
         assert_eq!(send(&rado, &request("POST", "/v1/open")).status, 400, "no body");
-        for (method, path) in [("POST", "/v1/hidden"), ("GET", "/v1/open"), ("GET", "/v1/refresh"), ("POST", "/v1/list"), ("GET", "/v2/list")] {
+        for (method, path) in [("POST", "/v1/hidden"), ("GET", "/v1/open"), ("GET", "/v1/refresh"), ("POST", "/v1/list"), ("GET", "/v2/list"), ("GET", "/v1/check")] {
             assert_eq!(send(&rado, &post(path, json!({ "key": "pr:4", "hidden": false })).with_method(method)).status, 404, "{method} {path}");
         }
         assert_eq!(send(&rado, &request("GET", "/v1/list?x=1")).status, 200);
@@ -912,7 +999,7 @@ mod tests {
     /// The contract with the device: ink-core parses this file.
     #[test]
     fn writeListFixture() {
-        let body = serde_json::to_string_pretty(&fake("fixture").read(list)).unwrap() + "\n";
+        let body = serde_json::to_string_pretty(&fake("fixture").read(|s| list(s, DAY))).unwrap() + "\n";
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ink/fixtures");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("list.json"), body).unwrap();

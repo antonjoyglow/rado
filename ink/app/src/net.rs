@@ -20,6 +20,8 @@ pub enum Command {
     Act(Action, Option<String>),
     /// Fetch the list now rather than at its next turn.
     Reload,
+    /// The Tefter screen shows (true) or not: the poll's pace. Showing it fetches the list now.
+    Tefter(bool),
 }
 
 pub enum Outcome {
@@ -31,12 +33,18 @@ pub fn spawn(config: Config, tx: Sender<Outcome>, commands: Receiver<Command>) {
     thread::spawn(move || {
         let mut etag = None;
         let mut backoff = Backoff::default();
+        let mut tefter = false;
         loop {
             let listed = fetch(&config, etag.as_deref());
             if let Ok(Fetched::Changed { etag: new, .. }) = &listed {
                 etag.clone_from(new);
             }
-            let next = Instant::now() + if listed.is_ok() { backoff.answered() } else { backoff.failed() };
+            let next = Instant::now() + match &listed {
+                // A rejected token shows the setup screen: no need to ask every 2 s.
+                Ok(Fetched::Unauthorized) => backoff.answered(false),
+                Ok(_) => backoff.answered(tefter),
+                Err(_) => backoff.failed(),
+            };
             if tx.send(Outcome::Listed(listed)).is_err() {
                 return;
             }
@@ -46,6 +54,12 @@ pub fn spawn(config: Config, tx: Sender<Outcome>, commands: Receiver<Command>) {
                     Ok(Command::Act(action, key)) => {
                         if tx.send(Outcome::Acted(act(&config, action, key.as_deref()))).is_err() {
                             return;
+                        }
+                    }
+                    Ok(Command::Tefter(shown)) => {
+                        tefter = shown;
+                        if shown {
+                            break;
                         }
                     }
                     Ok(Command::Reload) | Err(RecvTimeoutError::Timeout) => break,

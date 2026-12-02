@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::score::{self, Provider, ReviewItem, VoteMemory};
 use crate::store::{self, Settings, Store};
+use crate::tefter::{self, Todo};
 use crate::workspace::{self, Tracker, Workspace};
 use crate::source::{FailureKind, SourceError};
 use crate::{ado, export, github, group, queue};
@@ -236,6 +237,12 @@ pub struct Session {
     wake: bool,
     /// When the last poll that got a ticket started.
     poll_started: Option<DateTime<Utc>>,
+    /// TefterInk's to-dos, the same in every workspace, or why they couldn't be read at start.
+    tefter: Result<Vec<Todo>, String>,
+}
+
+fn unreadable_tefter(error: &str) -> String {
+    format!("Rado couldn't read your to-dos ({error}). Restart Rado once nothing else holds the file.")
 }
 
 /// A token that couldn't be read counts as saved: its source then fails with the read error instead of turning off,
@@ -259,8 +266,19 @@ impl Session {
             })
             .collect();
         let ws = WorkspaceState::load(&store, &loaded.settings.active_workspace);
-        let session =
-            Self { store, settings: loaded.settings, ws, parked: HashMap::new(), saved, polling: false, generation: 0, wake: false, poll_started: None };
+        let tefter = store.tefter();
+        let session = Self {
+            store,
+            settings: loaded.settings,
+            ws,
+            parked: HashMap::new(),
+            saved,
+            polling: false,
+            generation: 0,
+            wake: false,
+            poll_started: None,
+            tefter,
+        };
         (session, loaded.warning)
     }
 
@@ -645,6 +663,25 @@ impl Session {
         Some(applied)
     }
 
+    pub fn tefter(&self, today: chrono::NaiveDate) -> tefter::TefterView {
+        match &self.tefter {
+            Ok(todos) => tefter::view(todos, today),
+            Err(e) => tefter::TefterView { problem: Some(unreadable_tefter(e)), ..tefter::view(&[], today) },
+        }
+    }
+
+    /// Changes a to-do and saves the list. A change that couldn't be saved stays until Rado closes.
+    /// False when the to-dos couldn't be read at start: every change is refused until Rado restarts.
+    pub fn tefter_readable(&self) -> bool {
+        self.tefter.is_ok()
+    }
+
+    pub fn change_tefter(&mut self, change: tefter::Change, today: chrono::NaiveDate) -> Result<(), String> {
+        let todos = self.tefter.as_mut().map_err(|e| unreadable_tefter(e))?;
+        tefter::apply(todos, change, today, workspace::new_id)?;
+        self.store.save_tefter(todos).map_err(|e| format!("Changed, but not saved: {e}"))
+    }
+
     /// Hides or shows every PR of mine in the row, and saves the hidden list.
     pub fn set_hidden(&mut self, key: &str, hidden: bool) -> Result<(), String> {
         let row = self.row(key)?;
@@ -991,8 +1028,51 @@ pub(crate) mod tests {
             generation: 0,
             wake: false,
             poll_started: None,
+            tefter: Ok(Vec::new()),
         };
         Fixture { s, secrets, dir }
+    }
+
+    impl Session {
+        pub(crate) fn set_tefter(&mut self, todos: Vec<Todo>) {
+            self.tefter = Ok(todos);
+        }
+
+        pub(crate) fn set_unreadable_tefter(&mut self, error: String) {
+            self.tefter = Err(error);
+        }
+    }
+
+    #[test]
+    fn changeTefter_savesTheList_andALoadReadsItBack() {
+        let Fixture { mut s, secrets, dir } = two_workspaces("tefter");
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let add = tefter::Change::Add { text: "Call the bank".into(), note: String::new(), bucket: tefter::Bucket::Today };
+        s.change_tefter(add, today).unwrap();
+        let (loaded, _) = Session::load(Store::new(&dir.0, Box::new(secrets)));
+        assert_eq!(loaded.tefter(today).today.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Call the bank"]);
+    }
+
+    #[test]
+    fn changeTefter_unsaved_keepsTheChangeAndSaysSo() {
+        let Fixture { mut s, dir, .. } = two_workspaces("tefter-unsaved");
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        // A folder where the file goes makes the save fail.
+        std::fs::create_dir_all(dir.0.join("tefter.json")).unwrap();
+        let add = tefter::Change::Add { text: "Call the bank".into(), note: String::new(), bucket: tefter::Bucket::Today };
+        assert!(s.change_tefter(add, today).unwrap_err().starts_with("Changed, but not saved: "));
+        assert_eq!(s.tefter(today).today.len(), 1);
+    }
+
+    #[test]
+    fn changeTefter_unreadableAtStart_refusesEveryChange_soTheFileIsKept() {
+        let Fixture { mut s, .. } = two_workspaces("tefter-unreadable");
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        s.tefter = Err("Cannot read tefter.json: in use".into());
+        let add = tefter::Change::Add { text: "Call the bank".into(), note: String::new(), bucket: tefter::Bucket::Today };
+        assert!(s.change_tefter(add, today).unwrap_err().starts_with("Rado couldn't read your to-dos (Cannot read tefter.json: in use)"));
+        assert!(s.tefter(today).problem.is_some());
+        assert!(!s.data_dir().join("tefter.json").exists());
     }
 
     /// A session whose active workspace, `Acme` with a Jira tracker, lists `items` as refreshed at `refreshed`, with
