@@ -88,5 +88,50 @@
       "holdsMine": false,
       "draft": null
     }
-  ]
+  ],
+  "tefter": {
+    "date": "2026-11-25",
+    "today": [
+      {
+        "id": "t1",
+        "text": "Call the bank",
+        "note": "",
+        "done": false,
+        "carriedFrom": "2026-11-24"
+      },
+      {
+        "id": "t2",
+        "text": "Pick up the parcel",
+        "note": "before 11:00",
+        "done": false,
+        "carriedFrom": null
+      },
+      {
+        "id": "t3",
+        "text": "Water the plants",
+        "note": "",
+        "done": true,
+        "carriedFrom": null
+      }
+    ],
+    "tomorrow": [
+      {
+        "id": "t4",
+        "text": "Book the dentist",
+        "note": "",
+        "done": false,
+        "carriedFrom": null
+      }
+    ],
+    "later": [
+      {
+        "id": "t5",
+        "text": "Read the release notes",
+        "note": "",
+        "done": false,
+        "carriedFrom": null
+      }
+    ],
+    "problem": null
+  }
 }

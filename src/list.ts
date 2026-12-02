@@ -8,12 +8,16 @@ import { h, whenBlurred } from "./dom";
 import { bird, glow, yawn } from "./bird";
 import { checkedText, glows, listActions, newReviewsText, onFocus, onFresh, onSnapshot, refreshTitle, showStatus, statusLine, type Yawn } from "./status";
 import { counterPanel } from "./counter";
+import { localDate, openToday, tefterPanel } from "./tefter";
 import { DROPPED, lastingSaver, type LastingSaver } from "./save";
 import { extensionMessage } from "./extension";
 import { activeWorkspace, isTyping, stepWorkspace, trackerName, workspaceChip, workspaceStep, workspacesPanel } from "./workspaces";
 import {
   defaultListTab, inSection, noReviews, restoreTab, SECTIONS, SETTINGS_TABS, stepTab, type SectionKey, type SettingsTab,
 } from "./tabs";
+
+/** The list window's tabs: the review sections, then TefterInk's to-dos. */
+type ListTab = SectionKey | "tefter";
 
 /** When you last opened each row, by row key; "Review next" walks past the ones you just opened. */
 const openedAt = new Map<string, number>();
@@ -130,15 +134,24 @@ export function mountList(root: HTMLElement): void {
   const closeButton = h("button", { class: "icon", type: "button", title: "Close", onclick: () => void api.hideList() }, "✕");
   const workspace = workspaceChip(() => showSettings(true, "workspaces"), switchTo);
 
-  // One tab per section, always all eight so they never move. Created once; renderBody updates them in place.
-  const tabs = SECTIONS.map((s) => {
+  // One tab per section, always all of them so they never move, then TefterInk's to-dos. Created once; renderBody
+  // updates them in place.
+  const tabOf = <K extends ListTab>(s: { key: K; label: string; title: string }) => {
     const count = h("span", { class: "n" });
     const tab = h("button", { class: "tab", id: `tab-${s.key}`, title: s.title }, s.label, count, h("span", { class: "next-dot", ariaHidden: "true" }));
     return { key: s.key, count, tab };
-  });
-  let tab: SectionKey | null = restoreTab(recall(LIST_TAB_KEY), SECTIONS.map((s) => s.key));
-  const scrolls = new Map<SectionKey, number>();
-  const strip = tabList("Review sections", tabs, () => body, (key) => {
+  };
+  const reviewTabs = SECTIONS.map(tabOf);
+  const tefterTab = tabOf({ key: "tefter", label: "Tefter", title: "Your to-dos, also on the PocketBook" });
+  const tabs = [...reviewTabs, tefterTab];
+  const tefter = tefterPanel((change) => api.changeTefter(change).then(
+    () => { showFailure(null); return true; },
+    // "Changed, but not saved": Rado has the change, so the add box clears.
+    (e: unknown) => { showFailure(String(e)); return String(e).startsWith("Changed, but not saved"); },
+  ));
+  let tab: ListTab | null = restoreTab(recall(LIST_TAB_KEY), tabs.map((t) => t.key));
+  const scrolls = new Map<ListTab, number>();
+  const strip = tabList("Lists", tabs, () => body, (key) => {
     if (tab) scrolls.set(tab, body.scrollTop);
     tab = key;
     strip.select(key);
@@ -231,6 +244,26 @@ export function mountList(root: HTMLElement): void {
 
   const renderBody = () => {
     if (!snapshot) return;
+    const open = openToday(snapshot.tefter);
+    tefterTab.count.textContent = String(open);
+    tefterTab.tab.dataset.empty = String(open === 0);
+    const all = snapshot.items;
+    // The next review is never hidden, so its tab is its state.
+    const next = nextReview(all, openedAt);
+    // Blank until the reviews have loaded once.
+    if (snapshot.lastRefreshed || all.length > 0) for (const t of reviewTabs) {
+      const n = all.filter((i) => inSection(i, t.key)).length;
+      t.count.textContent = String(n);
+      t.tab.dataset.empty = String(n === 0);
+      t.tab.dataset.next = String(t.key === next?.state);
+    }
+    // Before the checks below: the to-dos don't need a token or a poll.
+    if (tab === "tefter") {
+      strip.select(tab);
+      if (body.firstChild !== tefter.el) body.replaceChildren(tefter.el);
+      tefter.render(snapshot.tefter);
+      return;
+    }
     body.replaceChildren();
     if (!snapshot.hasPat && !snapshot.hasGithubToken) {
       if (settingsPanel.hidden) showSettings(true, "workspaces");
@@ -241,17 +274,8 @@ export function mountList(root: HTMLElement): void {
       body.append(h("p", { class: "empty" }, snapshot.error ? "Nothing loaded yet." : "Loading your reviews…"));
       return;
     }
-    const all = snapshot.items;
     // Chosen once, on the first loaded snapshot, so the tab doesn't jump as counts change.
     tab ??= defaultListTab(all);
-    // The next review is never hidden, so its tab is its state.
-    const next = nextReview(all, openedAt);
-    for (const t of tabs) {
-      const n = all.filter((i) => inSection(i, t.key)).length;
-      t.count.textContent = String(n);
-      t.tab.dataset.empty = String(n === 0);
-      t.tab.dataset.next = String(t.key === next?.state);
-    }
     strip.select(tab);
     const current = tab;
     const inThis = all.filter((i) => inSection(i, current));
@@ -275,7 +299,7 @@ export function mountList(root: HTMLElement): void {
     ));
   };
 
-  void watchSnapshot((s) => {
+  const applySnapshot = (s: Snapshot) => {
     if (s.polling && !snapshot?.polling) pollingSince = Date.now();
     const rescaled = s.settings.textScale !== snapshot?.settings.textScale;
     const refreshed = glows(snapshot, s);
@@ -291,7 +315,8 @@ export function mountList(root: HTMLElement): void {
     renderBody();
     if (rescaled) revealTab();
     if (refreshed) glow(logo);
-  });
+  };
+  void watchSnapshot(applySnapshot);
   setInterval(renderStatus, 1000);
   document.addEventListener("visibilitychange", () => {
     // A failed action's error is about that visit; the list hides when it loses focus.
@@ -301,6 +326,8 @@ export function mountList(root: HTMLElement): void {
   window.addEventListener("focus", () => {
     // Rows opened since the last render change which review is next.
     renderBody();
+    // The to-dos' days move at midnight without a snapshot to say so.
+    if (snapshot && snapshot.tefter.date !== localDate()) void api.snapshot().then(applySnapshot);
     settleYawn(onFocus(heldYawn));
   });
   window.addEventListener("keydown", (e) => {

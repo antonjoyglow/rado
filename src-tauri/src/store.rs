@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::queue::{self, Queue, ReadError};
 use crate::score::{Provider, VoteMemory};
+use crate::tefter::Todo;
 use crate::workspace::{self, Legacy, Workspace};
 
 const KEYRING_SERVICE: &str = "review-bracket";
@@ -17,6 +18,7 @@ const MEMORY_FILE: &str = "votes.json";
 const HIDDEN_FILE: &str = "hidden.json";
 const HIDDEN_SOURCES_FILE: &str = "hidden-sources.json";
 const VOTES_ORGANIZATION_FILE: &str = "votes-organization.json";
+const TEFTER_FILE: &str = "tefter.json";
 /// A copy of the settings file from before workspaces, written once and never overwritten.
 const BACKUP_FILE: &str = "settings.pre-workspaces.json";
 
@@ -516,6 +518,20 @@ impl Store {
 
     pub fn save_vote_organization(&self, id: &str, organization: &str) -> Result<(), String> {
         self.write_in(id, VOTES_ORGANIZATION_FILE, &organization)
+    }
+
+    /// TefterInk's to-dos, one list for every workspace. A damaged file is copied aside first, since the next save
+    /// replaces it; a file that can't be read now (another program holds it) is an error, so no save replaces it.
+    pub fn tefter(&self) -> Result<Vec<Todo>, String> {
+        match queue::read_json_file::<Vec<Todo>>(&self.data_dir.join(TEFTER_FILE)) {
+            Ok(todos) => Ok(todos.unwrap_or_default()),
+            Err(ReadError::Unreadable(e)) => Err(e),
+            Err(ReadError::Invalid(_)) => Ok(read_keeping_damaged(&self.data_dir, TEFTER_FILE)),
+        }
+    }
+
+    pub fn save_tefter(&self, todos: &[Todo]) -> Result<(), String> {
+        queue::write_json_atomic(&self.data_dir.join(TEFTER_FILE), &todos)
     }
 
     /// The queue for the MCP server (`rado-mcp`), which reads it and never touches the PAT, to be written once the

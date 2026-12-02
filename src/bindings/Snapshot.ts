@@ -4,6 +4,7 @@ import type { NewerRelease } from "./NewerRelease";
 import type { ReviewItem } from "./ReviewItem";
 import type { Saved } from "./Saved";
 import type { Settings } from "./Settings";
+import type { TefterView } from "./TefterView";
 
 export type Snapshot = { 
 /**
@@ -13,7 +14,7 @@ warning: string | null,
 /**
  * A GitHub release newer than this Rado, for the list's Download link.
  */
-newerRelease: NewerRelease | null, items: Array<ReviewItem>, 
+newerRelease: NewerRelease | null, tefter: TefterView, items: Array<ReviewItem>, 
 /**
  * The counter's numbers for `items`.
  */

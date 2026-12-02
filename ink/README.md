@@ -1,6 +1,6 @@
 # rado-ink
 
-Rado's "what waits on me" on a PocketBook Era Color (firmware 6.10). It shows the active workspace of the Rado on your laptop, and a tap on an item opens it on the laptop or hides it there. Pairing on the laptop side is in [docs/pocketbook.md](../docs/pocketbook.md).
+Rado's "what waits on me" on a PocketBook Era Color (firmware 6.10). It shows the active workspace of the Rado on your laptop, and a tap on an item opens it on the laptop or hides it there. A second screen, Tefter (TefterInk), shows the to-dos from Rado's Tefter tab, and a tap ticks one off. Pairing on the laptop side is in [docs/pocketbook.md](../docs/pocketbook.md).
 
 - `core/`: the host-testable part (config, the API, the page's model with its action flow, retry timing).
 - `app/`: the InkView and Slint shell; with the `preview` feature, a desktop window instead.
@@ -26,7 +26,7 @@ The built app links Slint under GPL-3.0, so it is GPL-3.0 as a whole; the crates
 
 ## How it works
 
-The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers with a list, and after 5, 10, 20, 40 and then every 60 s while it doesn't (no answer, or an error). An action goes to Rado as soon as it is tapped, and the list is asked for again right after a hide, or an action that found its item gone. The page redraws only when what it shows changes.
+The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers with a list, and every 2 s while the Tefter page shows, so a to-do changed on the laptop shows there within about 2 s; and after 5, 10, 20, 40 and then every 60 s while it doesn't (no answer, or an error). An unchanged list costs a 304. An action goes to Rado as soon as it is tapped, and the list is asked for again right after a hide or a tick, or an action that found its item gone. The page redraws only when what it shows changes.
 
 **Screens:**
 
@@ -35,10 +35,11 @@ The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answer
 | Pair with Rado | `rado.cfg` is missing or wrong, or Rado rejected its token | what is wrong, and the pairing steps |
 | Waiting | no list yet | "Connecting to Rado at host:port…", "Can't reach … Trying again." or Rado's error |
 | List | Rado answered | the notifier below |
+| Tefter | **Tefter** in the list's header | the to-dos below; **Reviews** goes back |
 
 **The list page**, top to bottom:
 
-1. The workspace name, "updated HH:MM" (Rado's last refresh), **Refresh** (Rado polls now, unless it started a poll in the last 30 seconds) and **Exit**.
+1. The workspace name, "updated HH:MM" (Rado's last refresh), **Refresh** (Rado polls now, unless it started a poll in the last 30 seconds), **Tefter** and **Exit**.
 2. Banners: an action's progress ("Sending to Rado…") and then its outcome for 10 s, "Offline, list from HH:MM" once Rado stops answering, or "`<Rado's error>` · list from HH:MM" when it answers with an error (the last list stays either way), and Rado's source error.
 3. The bubble: how many reviews wait on me, with a mood line. Green at 0 ("All clear!" when nothing waits at all), blue at 1–3, orange at 4–27, red from 28 ("Review avalanche!" from 40, where the laptop's counter turns full red). The bands are in `core/src/model.rs`.
 4. Chips: *N urgent* (red), *N new* (teal), *N yours* (amber).
@@ -57,6 +58,16 @@ The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answer
 | Not mine / Hide | Hide when the item holds a PR of mine | Marked not mine / Hidden; the item leaves the page as it leaves the counter |
 
 **Cancel**, or a tap beside the buttons, closes them. One action runs at a time. A failure shows Rado's own text, or "Couldn't reach Rado". When the item is gone from Rado's list, the page reloads instead.
+
+**The Tefter page**, top to bottom:
+
+1. "Tefter · Wed 2 Dec" (the laptop's today), **Reviews** and **Exit**.
+2. The same action and offline banners as the list page, and Rado's reason when it couldn't read the to-dos. Rado's source error stays on the list page.
+3. Today's progress: "2 of 5 done".
+4. Today, Tomorrow and Later, each day with to-dos as a heading and then its to-dos, 13 lines per page: a box (filled grey when done), the text, the note in grey, and FROM MON on an open one carried over from an earlier day (FROM 24 NOV after a week). With nothing planned, or a Rado older than TefterInk, it says so.
+5. With more than one page, ‹ and ›; the list page keeps its own page.
+
+**Tapping a to-do** ticks it, or unticks a done one, in Rado at once: "Sending to Rado…", then "Ticked off" or "Back on the list", and the list is fetched again, so the box changes only once Rado has it. Unreachable, it says "Couldn't reach Rado" and the to-do stays as it was. Adding, editing and moving to-dos happen in Rado's Tefter tab on the laptop.
 
 **NEW:** everything on the first list after the app starts counts as seen. An item that starts waiting later, comes back, or moves to Re-review is NEW until the bubble is tapped. Seen marks live in memory only, so restarting the app marks everything seen.
 

@@ -63,7 +63,7 @@ test("keyboard only: Tab reaches a row, Enter opens it, arrows and End move betw
   await page.keyboard.press("ArrowRight");
   await expect(page.locator("#tab-reReview")).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("End");
-  await expect(page.locator("#tab-hidden")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#tab-tefter")).toHaveAttribute("aria-selected", "true");
 });
 
 test("keyboard only: Copy is reachable by Tab and visible when focused", async ({ page }) => {

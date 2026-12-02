@@ -101,9 +101,19 @@ export function snapshot(extra = {}) {
     hasPat: true,
     hasGithubToken: false,
     saved: Object.fromEntries(s.workspaces.map((w) => [w.id, { pat: true, githubToken: false }])),
+    tefter: tefter(),
     ...extra,
     settings: s,
   };
+}
+
+/** TefterInk's to-dos as Rado sends them, on Wed 2 Dec 2026. */
+export function tefter(extra = {}) {
+  return { date: "2026-12-02", today: [], tomorrow: [], later: [], problem: null, ...extra };
+}
+
+export function todo(extra = {}) {
+  return { id: "t1", text: "To-do", note: "", done: false, carriedFrom: null, ...extra };
 }
 
 /** Every fact `rowFacts` can show, a ticket, a PR not assigned to you and a linked agent draft. */

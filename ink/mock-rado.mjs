@@ -19,7 +19,7 @@ createServer((req, res) => {
   };
   if (req.headers.authorization !== `Bearer ${token}`) return send(401, '{"error":"unauthorized"}');
   // Every action succeeds and changes nothing.
-  if (req.method === "POST" && ["/v1/refresh", "/v1/open", "/v1/ticket", "/v1/draft", "/v1/hide"].includes(req.url)) {
+  if (req.method === "POST" && ["/v1/refresh", "/v1/open", "/v1/ticket", "/v1/draft", "/v1/hide", "/v1/check", "/v1/uncheck"].includes(req.url)) {
     req.resume();
     return req.on("end", () => send(204, ""));
   }

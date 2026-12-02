@@ -2,6 +2,8 @@ use std::time::Duration;
 
 /// How often the list is asked for while Rado answers.
 pub const POLL: Duration = Duration::from_secs(30);
+/// The same while the Tefter screen shows, so a to-do changed on the laptop shows within about 2 s.
+pub const POLL_TEFTER: Duration = Duration::from_secs(2);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LAST_RETRY: Duration = Duration::from_secs(60);
 
@@ -12,9 +14,9 @@ pub struct Backoff {
 }
 
 impl Backoff {
-    pub fn answered(&mut self) -> Duration {
+    pub fn answered(&mut self, tefter: bool) -> Duration {
         self.retry = None;
-        POLL
+        if tefter { POLL_TEFTER } else { POLL }
     }
 
     pub fn failed(&mut self) -> Duration {
@@ -30,11 +32,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failures_backOffFrom5To60_andAnAnswerGoesBackTo30() {
+    fn failures_backOffFrom5To60_andAnAnswerGoesBackToThePoll() {
         let mut backoff = Backoff::default();
         let waits: Vec<u64> = (0..6).map(|_| backoff.failed().as_secs()).collect();
         assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
-        assert_eq!(backoff.answered(), POLL);
+        assert_eq!(backoff.answered(false), POLL);
         assert_eq!(backoff.failed().as_secs(), 5);
+        assert_eq!(backoff.answered(true), POLL_TEFTER);
     }
 }

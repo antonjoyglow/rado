@@ -12,6 +12,7 @@ mod releases;
 mod session;
 mod source;
 mod store;
+mod tefter;
 mod workspace;
 
 use std::collections::{HashMap, HashSet};
@@ -67,11 +68,17 @@ struct Snapshot {
     warning: Option<String>,
     /// A GitHub release newer than this Rado, for the list's Download link.
     newer_release: Option<releases::NewerRelease>,
+    tefter: tefter::TefterView,
 }
 
 impl Inner {
     fn snapshot(&self) -> Snapshot {
-        Snapshot { status: self.session.status(), warning: self.load_warning.clone(), newer_release: self.newer_release.clone() }
+        Snapshot {
+            status: self.session.status(),
+            warning: self.load_warning.clone(),
+            newer_release: self.newer_release.clone(),
+            tefter: self.session.tefter(tefter::today()),
+        }
     }
 }
 
@@ -428,6 +435,11 @@ fn set_hidden(app: AppHandle, key: String, hidden: bool) -> Result<(), String> {
     session(&app, |s| s.set_hidden(&key, hidden))
 }
 
+#[tauri::command]
+fn change_tefter(app: AppHandle, change: tefter::Change) -> Result<(), String> {
+    session(&app, |s| s.change_tefter(change, tefter::today()))
+}
+
 impl ink::Rado for AppHandle {
     fn read<T>(&self, f: impl FnOnce(&Session) -> T) -> T {
         read(self, f)
@@ -734,6 +746,7 @@ pub fn run() {
             open_ticket,
             copy_row,
             set_hidden,
+            change_tefter,
             ink_status,
             pair_ink,
             unpair_ink,
