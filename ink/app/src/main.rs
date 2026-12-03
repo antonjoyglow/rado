@@ -266,19 +266,25 @@ fn main() {
     /// The sleep mode found at start, put back when the app ends.
     static SLEEP_MODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 
+    /// Lets the device sleep and power off again on its own timers.
+    fn let_sleep(iv: &Inkview) {
+        if let Some(&mode) = SLEEP_MODE.get() {
+            // SAFETY: both take plain values.
+            unsafe {
+                iv.iv_sleepmode(mode);
+                iv.SetAutoPowerOff(true);
+            }
+        }
+    }
+
     /// When the UI thread ends, by Exit or by a panic, lets the device sleep again and closes the app the InkView way,
-    /// so the device never keeps a frozen page.
+    /// so the device never keeps a frozen page. When InkView closes the app itself, its Exit event does the first part.
     struct CloseOnDrop(&'static Inkview);
     impl Drop for CloseOnDrop {
         fn drop(&mut self) {
-            // SAFETY: these take plain values; InkView returns to where the app was started from.
-            unsafe {
-                if let Some(&mode) = SLEEP_MODE.get() {
-                    self.0.iv_sleepmode(mode);
-                    self.0.SetAutoPowerOff(true);
-                }
-                self.0.CloseApp();
-            }
+            let_sleep(self.0);
+            // SAFETY: CloseApp takes no arguments; InkView returns to where the app was started from.
+            unsafe { self.0.CloseApp() };
         }
     }
 
@@ -301,7 +307,7 @@ fn main() {
             // SAFETY: InkView calls on the InkView thread, before the UI thread draws anything.
             unsafe {
                 iv.SetPanelType(PANEL_FLAGS_PANEL_NO_FB_OFFSET as i32);
-                // The device stays awake while the app shows; CloseOnDrop puts its timers back.
+                // The device stays awake while the app shows; let_sleep puts its timers back.
                 let _ = SLEEP_MODE.set(iv.GetSleepmode());
                 iv.iv_sleepmode(0);
                 iv.SetAutoPowerOff(false);
@@ -311,6 +317,9 @@ fn main() {
                     iv.NetConnect(std::ptr::null());
                 }
             }
+        }
+        if event == Event::Exit {
+            let_sleep(iv);
         }
         events.send(SlintEvent::InkviewEvent(event)).ok()
     });
