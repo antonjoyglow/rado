@@ -16,6 +16,8 @@ default = ["preview"]
 preview = ["slint/backend-winit"]
 # The PocketBook app, cross-built by `just build`.
 device = ["dep:inkview", "dep:inkview-slint"]
+# Panics a minute after start, for the device checklist in ink/README.md (`just build-panic`).
+panic-test = []
 
 [dependencies]
 ink-core = { path = "../core" }
