@@ -130,15 +130,11 @@ fn run(config_path: &str, full_refresh: Rc<dyn Fn()>) -> Result<(), slint::Platf
     });
 
     #[cfg(feature = "panic-test")]
-    let started = std::time::Instant::now();
+    slint::Timer::single_shot(Duration::from_secs(60), || panic!("panic-test: the forced panic of ink/README.md's device checklist"));
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, TICK, {
         let (model, render) = (model.clone(), render.clone());
         move || {
-            #[cfg(feature = "panic-test")]
-            if started.elapsed() > Duration::from_secs(60) {
-                panic!("panic-test: the forced panic of ink/README.md's device checklist");
-            }
             for outcome in rx.try_iter() {
                 let mut model = model.borrow_mut();
                 match outcome {
@@ -154,7 +150,8 @@ fn run(config_path: &str, full_refresh: Rc<dyn Fn()>) -> Result<(), slint::Platf
             render();
         }
     });
-    render();
+    // From inside the event loop, so the first page's full refresh comes after the page is drawn.
+    slint::Timer::single_shot(Duration::ZERO, move || render());
     ui.run()
 }
 
