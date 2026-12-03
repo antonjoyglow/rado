@@ -19,14 +19,13 @@ The built app links Slint under GPL-3.0, so it is GPL-3.0 as a whole; the crates
    - `rado.cfg` to `system/config/rado.cfg`.
 
    With the PocketBook mounted on this computer, `just copy E:` copies the app. When USB storage is blocked here, `node scripts/serve.mjs "<path to rado-ink.app>" "<path to rado.cfg>"` offers both files on the laptop's Wi-Fi address (port 8765, links printed) for another computer on the same Wi-Fi to download and copy; Windows Firewall asks the first time whether Node may accept connections. Stop it with Ctrl+C, then delete every copy of `rado.cfg` but the device's: it holds the token.
-3. **Keep the device awake:** the app doesn't turn standby or auto power-off off yet (#185), so the device's own timers close it. Set its lock and power-off timers to the longest values or Never (Settings → Saving battery on 6.x firmware; to confirm).
-4. **Start** rado-ink from the Applications list. It turns Wi-Fi on at start if it is off.
+3. **Start** rado-ink from the Applications list. It turns Wi-Fi on at start if it is off, and keeps the device from sleeping or powering off while it is open; on Exit, or if it crashes, the device's own timers apply again. Dock it on a charger to keep it open all day.
 
 **Updating:** replace `applications/rado-ink.app`; the config stays. After **Replace token**, or when the laptop's Wi-Fi address changes, copy a fresh `rado.cfg` and start rado-ink again: it reads the config only at start.
 
 ## How it works
 
-The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers with a list, and every 2 s while the Tefter page shows, so a to-do changed on the laptop shows there within about 2 s; and after 5, 10, 20, 40 and then every 60 s while it doesn't (no answer, or an error). An unchanged list costs a 304. An action goes to Rado as soon as it is tapped, and the list is asked for again right after a hide or a tick, or an action that found its item gone. The page redraws only when what it shows changes.
+The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answers with a list, and every 2 s while the Tefter page shows, so a to-do changed on the laptop shows there within about 2 s; and after 5, 10, 20, 40 and then every 60 s while it doesn't (no answer, or an error). An unchanged list costs a 304. An action goes to Rado as soon as it is tapped, and the list is asked for again right after a hide or a tick, or an action that found its item gone. The page redraws only when what it shows changes, as a partial update without a flash. A new screen or page, and every 10th redraw of the same page, end in a full refresh, the flash that clears e-ink ghosting.
 
 **Screens:**
 
@@ -75,4 +74,17 @@ The app asks Rado for `GET /v1/list` with the token every 30 s while Rado answer
 
 - `just preview` runs the page in a desktop window (it builds with MSVC through `../scripts/msvc.cmd`) against `mock-rado.mjs`, which serves `target/preview-list.json`, copied once from `fixtures/list.json`. Edit that copy while it runs to change the list; stop the mock for the offline banner.
 - `cargo test -p ink-core` runs the model's tests; CI also runs clippy for the preview and device builds.
-- The PocketBook SDK emulator setup (WSL, Docker, 8-bit grey only) is in the comments of #183.
+- The PocketBook SDK emulator setup (WSL, Docker, 8-bit grey only) is in the comments of #183. Its staged config sets `autopoweroff=0`, which hides whether the app keeps the device awake: remove that line to check it there.
+
+## Device checklist
+
+Run once on the device before a release that changes the app, starting from a clean checkout: `just build`, then Install above, with a Rado from the same branch on the laptop.
+
+1. The list page shows the real list. A change on the laptop (hide a row, or a new review) shows within about 30 s, with NEW on a new item.
+2. "updated HH:MM" matches the laptop's clock.
+3. The page buttons and the page-turn keys turn pages, and each turn ends in one clean flash with no leftover band.
+4. The heat bubble, chips, tier dots and tags read in colour, and the Urgent tag reads from its word alone.
+5. On Tefter, a to-do ticked on the laptop shows within about 2 s, and a tap on the device ticks it in Rado.
+6. Docked on USB charge with the app open for an hour: the device doesn't sleep, Wi-Fi stays up, and no ghosting builds up.
+7. Exit returns to the Applications list, and the device sleeps again on its normal schedule.
+8. `just build-panic`, copy that app and start it: about a minute later it closes by itself, and the device sleeps again on its normal schedule. Copy the normal build back afterwards.

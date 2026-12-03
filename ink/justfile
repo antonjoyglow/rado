@@ -10,6 +10,11 @@ preview:
 build:
     ./scripts/build-device.ps1
 
+# The same app, but it panics a minute after start: for the device checklist's panic check. Rebuild with `just build`
+# afterwards, since both write target/rado-ink.app.
+build-panic:
+    ./scripts/build-device.ps1 -Features 'device,panic-test'
+
 # Copies the built app to the PocketBook mounted at `drive` (for example E:)
 copy drive:
     Copy-Item target/rado-ink.app {{drive}}/applications/rado-ink.app

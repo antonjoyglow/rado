@@ -57,4 +57,4 @@ jobs:
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path ink/Cargo.toml -p ink-core
       - run: cargo clippy --manifest-path ink/Cargo.toml --workspace --all-targets -- -D warnings
-      - run: cargo clippy --manifest-path ink/Cargo.toml -p ink-app --no-default-features --features device -- -D warnings
+      - run: cargo clippy --manifest-path ink/Cargo.toml -p ink-app --no-default-features --features device,panic-test -- -D warnings

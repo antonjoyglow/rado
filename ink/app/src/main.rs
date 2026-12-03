@@ -11,6 +11,7 @@ use std::time::Duration;
 use ink_core::api::{Action, Tier as CoreTier};
 use ink_core::config;
 use ink_core::model::{Heat as CoreHeat, Model, Screen, View};
+use ink_core::refresh::Refresh;
 use net::{Command, Outcome};
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -23,7 +24,8 @@ fn now() -> chrono::DateTime<chrono::FixedOffset> {
     chrono::Local::now().fixed_offset()
 }
 
-fn run(config_path: &str) -> Result<(), slint::PlatformError> {
+/// `full_refresh` flashes the whole screen with what was last drawn.
+fn run(config_path: &str, full_refresh: Rc<dyn Fn()>) -> Result<(), slint::PlatformError> {
     let config = config::load(config_path, std::fs::read_to_string(config_path));
     let ui = AppWindow::new()?;
     ui.set_config_path(config_path.into());
@@ -35,6 +37,7 @@ fn run(config_path: &str) -> Result<(), slint::PlatformError> {
     let model = Rc::new(RefCell::new(Model::new(config)));
     let shown: Rc<RefCell<Option<View>>> = Rc::default();
 
+    let refresh = RefCell::new(Refresh::default());
     let render = Rc::new({
         let (ui, model, shown) = (ui.as_weak(), model.clone(), shown.clone());
         move || {
@@ -44,6 +47,11 @@ fn run(config_path: &str) -> Result<(), slint::PlatformError> {
             }
             if let Some(ui) = ui.upgrade() {
                 draw(&ui, &view);
+                if refresh.borrow_mut().full(&view) {
+                    // Slint draws the new page, as a partial update, before the event loop runs this timer.
+                    let full_refresh = full_refresh.clone();
+                    slint::Timer::single_shot(Duration::ZERO, move || full_refresh());
+                }
             }
             shown.replace(Some(view));
         }
@@ -121,10 +129,16 @@ fn run(config_path: &str) -> Result<(), slint::PlatformError> {
         let _ = slint::quit_event_loop();
     });
 
+    #[cfg(feature = "panic-test")]
+    let started = std::time::Instant::now();
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, TICK, {
         let (model, render) = (model.clone(), render.clone());
         move || {
+            #[cfg(feature = "panic-test")]
+            if started.elapsed() > Duration::from_secs(60) {
+                panic!("panic-test: the forced panic of ink/README.md's device checklist");
+            }
             for outcome in rx.try_iter() {
                 let mut model = model.borrow_mut();
                 match outcome {
@@ -229,7 +243,7 @@ fn draw(ui: &AppWindow, view: &View) {
 #[cfg(not(feature = "device"))]
 fn main() -> Result<(), slint::PlatformError> {
     let path = std::env::args().nth(1).unwrap_or_else(|| config::CONFIG_PATH.into());
-    run(&path)
+    run(&path, Rc::new(|| {}))
 }
 
 #[cfg(feature = "device")]
@@ -240,23 +254,34 @@ fn main() {
     use inkview_slint::{Backend, Event as SlintEvent};
 
     fn run_on<P: PixelFormat + Copy + Default>(
+        iv: &'static Inkview,
         screen: Screen<'static, P>,
         events: mpsc::Sender<SlintEvent>,
         ui_events: mpsc::Receiver<SlintEvent>,
     ) {
         slint::platform::set_platform(Box::new(Backend::new(screen, events, ui_events))).expect("the platform is set once");
-        if let Err(e) = run(config::CONFIG_PATH) {
+        // SAFETY: FullUpdate takes no arguments; the backend's own screen updates run on this thread too.
+        if let Err(e) = run(config::CONFIG_PATH, Rc::new(move || unsafe { iv.FullUpdate() })) {
             eprintln!("rado-ink: {e}");
         }
     }
 
-    /// Closes the app the InkView way when the UI thread ends, by Exit or by a panic, so the device never keeps a
-    /// frozen page.
+    /// The sleep mode found at start, put back when the app ends.
+    static SLEEP_MODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+    /// When the UI thread ends, by Exit or by a panic, lets the device sleep again and closes the app the InkView way,
+    /// so the device never keeps a frozen page.
     struct CloseOnDrop(&'static Inkview);
     impl Drop for CloseOnDrop {
         fn drop(&mut self) {
-            // SAFETY: CloseApp takes no arguments; InkView returns to where the app was started from.
-            unsafe { self.0.CloseApp() };
+            // SAFETY: these take plain values; InkView returns to where the app was started from.
+            unsafe {
+                if let Some(&mode) = SLEEP_MODE.get() {
+                    self.0.iv_sleepmode(mode);
+                    self.0.SetAutoPowerOff(true);
+                }
+                self.0.CloseApp();
+            }
         }
     }
 
@@ -269,8 +294,8 @@ fn main() {
             // The framebuffer exists only once InkView has sent Init.
             while !matches!(ui_events.recv(), Ok(SlintEvent::InkviewEvent(Event::Init))) {}
             match WhichScreen::new(iv) {
-                WhichScreen::BB8(screen) => run_on(screen, events, ui_events),
-                WhichScreen::RGB24(screen) => run_on(screen, events, ui_events),
+                WhichScreen::BB8(screen) => run_on(iv, screen, events, ui_events),
+                WhichScreen::RGB24(screen) => run_on(iv, screen, events, ui_events),
             }
         }
     });
@@ -279,6 +304,10 @@ fn main() {
             // SAFETY: InkView calls on the InkView thread, before the UI thread draws anything.
             unsafe {
                 iv.SetPanelType(PANEL_FLAGS_PANEL_NO_FB_OFFSET as i32);
+                // The device stays awake while the app shows; CloseOnDrop puts its timers back.
+                let _ = SLEEP_MODE.set(iv.GetSleepmode());
+                iv.iv_sleepmode(0);
+                iv.SetAutoPowerOff(false);
                 // NetConnect shows its own dialog and hung once when called off this thread, so it runs here and
                 // only while Wi-Fi is down.
                 if iv.QueryNetwork() as u32 & NET_CONNECTED == 0 {
