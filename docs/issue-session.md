@@ -18,6 +18,7 @@ Keep a good pace: no tests after every edit, only the check at the end (step 4).
    - English only;
    - test names in the file's existing style.
 4. **Check once at the end:** `npm ci` (once), then `npm run check` (tsc, vitest, Rust tests, clippy `--all-targets -D warnings`) when `src-tauri/` or `src/bindings` changed, otherwise `npm run check:node` (tsc, vitest) and `npm run e2e`.
+   - For parallel e2e runs, assign a different free port to each session. Set it in that session's shell before running `npm run e2e` (PowerShell: `$env:RADO_E2E_PORT = '1431'`, Git Bash: `export RADO_E2E_PORT=1431`). The default is 1430. If the port is taken, the run stops instead of reusing another session's server. Pick a different port and retry.
    - All sessions share one Rust target dir: set `CARGO_TARGET_DIR=C:\Users\AntonisCharalampidis\dev\repos\personal\rado\src-tauri\target` (sessions mostly run one at a time).
    - The first build takes minutes: run it in the background, with the output in a file you grep afterwards for `test result`, `error` and `warning`.
    - `scripts\msvc.cmd` passes the command's exit code through, so a failing step fails `npm run check`.
